@@ -145,6 +145,7 @@ data class ConnectionConfig(
     val baseUrl: String = DEFAULT_BRIDGE_URL,
     val accessToken: String? = null,
     val hostName: String? = null,
+    val deviceId: String? = null,
 ) {
     val isPaired: Boolean
         get() = !accessToken.isNullOrBlank()
@@ -153,3 +154,120 @@ data class ConnectionConfig(
         const val DEFAULT_BRIDGE_URL = "http://192.168.1.6:7842"
     }
 }
+
+@Serializable
+data class HostStatus(
+    val hostName: String = "",
+    val advertiseHost: String = "",
+    val port: Int = 7842,
+    val hostMode: String = "standalone",
+    val agyVersion: String? = null,
+    val engines: EngineReadiness = EngineReadiness(liveAgy2Ready = false, acpReady = false),
+)
+
+@Serializable
+data class PairedDevice(
+    val deviceId: String,
+    val deviceName: String,
+    val platform: String = "android",
+    val createdAt: String = "",
+    val lastSeenAt: String = "",
+)
+
+@Serializable
+data class DevicesResponse(
+    val devices: List<PairedDevice> = emptyList(),
+)
+
+@Serializable
+data class CreateConversationRequest(
+    val engine: EngineKind = EngineKind.LIVE_AGY2,
+    val projectId: String? = null,
+    val title: String? = null,
+    val model: String? = null,
+    val effort: String? = null,
+    val prompt: String? = null,
+    val attachmentIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class UpdateConversationRequest(
+    val title: String? = null,
+    val pinned: Boolean? = null,
+    val starred: Boolean? = null,
+    val archived: Boolean? = null,
+)
+
+@Serializable
+data class SendMessageRequest(
+    val content: String,
+    val model: String? = null,
+    val effort: String? = null,
+    val attachmentIds: List<String> = emptyList(),
+)
+
+@Serializable
+data class SendMessageResponse(
+    val accepted: Boolean = true,
+    val conversationId: String = "",
+)
+
+@Serializable
+data class TranscriptResponse(
+    val conversationId: String,
+    val steps: List<TranscriptStep> = emptyList(),
+)
+
+@Serializable
+data class SubagentItem(
+    val id: String,
+    val role: String,
+    val status: String = "done",
+)
+
+@Serializable
+data class ConversationOverview(
+    val conversationId: String,
+    val artifacts: List<ArtifactItem> = emptyList(),
+    val modifiedFiles: List<String> = emptyList(),
+    val subagents: List<SubagentItem> = emptyList(),
+)
+
+@Serializable
+data class ModelOption(
+    val id: String,
+    val displayName: String,
+    val availableOnLiveAgy2: Boolean = true,
+    val availableOnAcp: Boolean = true,
+)
+
+@Serializable
+data class ModelsResponse(
+    val models: List<ModelOption> = emptyList(),
+)
+
+@Serializable
+data class QuotaGroup(
+    val name: String,
+    val buckets: List<QuotaBucket> = emptyList(),
+)
+
+@Serializable
+data class QuotaSnapshot(
+    val fetchedAt: String = "",
+    val groups: List<QuotaGroup> = emptyList(),
+)
+
+@Serializable
+data class StagedUpload(
+    val uploadId: String,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long = 0L,
+)
+
+@Serializable
+data class ApiError(
+    val error: String,
+    val message: String? = null,
+)
