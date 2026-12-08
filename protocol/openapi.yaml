@@ -1,0 +1,686 @@
+openapi: 3.1.0
+info:
+  title: Pocket Agy Bridge API
+  version: 1.0.0
+  description: >
+    Local-first (and tunnel-ready) REST API connecting the Pocket Agy Android app
+    to live Google Antigravity 2.0 via official Sidecar APIs and optional agy acp.
+servers:
+  - url: http://192.168.1.6:7842
+    description: Default LAN Host Bridge
+
+security:
+  - bearerAuth: []
+
+paths:
+  /health:
+    get:
+      summary: Bridge health & engine readiness check
+      security: []
+      responses:
+        "200":
+          description: Bridge status snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HealthResponse"
+
+  /api/v1/pair/exchange:
+    post:
+      summary: Exchange a single-use 6-digit pairing PIN / QR token for a device Bearer token
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pin, deviceName]
+              properties:
+                pin:
+                  type: string
+                  pattern: "^[0-9]{6}$"
+                deviceName:
+                  type: string
+                  minLength: 1
+                  maxLength: 80
+                platform:
+                  type: string
+                  enum: [android]
+                  default: android
+      responses:
+        "200":
+          description: Paired successfully
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PairExchangeResponse"
+        "401":
+          description: Invalid or expired PIN
+
+  /api/v1/status:
+    get:
+      summary: Authenticated host info, sidecar status, and engine capabilities
+      responses:
+        "200":
+          description: Authenticated status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/HostStatus"
+
+  /api/v1/projects:
+    get:
+      summary: List Antigravity 2.0 projects from ~/.gemini/config/projects/*.json
+      responses:
+        "200":
+          description: Project list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [projects]
+                properties:
+                  projects:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ProjectItem"
+
+  /api/v1/conversations:
+    get:
+      summary: List conversations across Live Antigravity 2.0 and Interactive ACP
+      parameters:
+        - name: projectId
+          in: query
+          schema:
+            type: string
+        - name: engine
+          in: query
+          schema:
+            $ref: "#/components/schemas/EngineKind"
+        - name: includeArchived
+          in: query
+          schema:
+            type: boolean
+            default: false
+        - name: pageSize
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 30
+        - name: pageToken
+          in: query
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Paginated conversations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversations]
+                properties:
+                  conversations:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ConversationSummary"
+                  nextPageToken:
+                    type: string
+                    nullable: true
+    post:
+      summary: Create a new conversation (defaults to live_agy2)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                engine:
+                  $ref: "#/components/schemas/EngineKind"
+                projectId:
+                  type: string
+                title:
+                  type: string
+                model:
+                  type: string
+                effort:
+                  type: string
+                  enum: [low, medium, high, xhigh, max]
+                prompt:
+                  type: string
+                attachmentIds:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "201":
+          description: Conversation created
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationSummary"
+
+  /api/v1/conversations/{conversationId}:
+    get:
+      summary: Read conversation metadata, runState, and capabilities
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      responses:
+        "200":
+          description: Conversation details
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationSummary"
+    patch:
+      summary: Update conversation annotations (title, pinned, starred, archived)
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                pinned:
+                  type: boolean
+                starred:
+                  type: boolean
+                archived:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated conversation
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationSummary"
+    delete:
+      summary: Permanently delete a conversation
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      responses:
+        "204":
+          description: Deleted
+
+  /api/v1/conversations/{conversationId}/transcript:
+    get:
+      summary: Read transcript steps (optionally after a cursor stepIndex)
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: afterStepIndex
+          in: query
+          schema:
+            type: integer
+            minimum: -1
+            default: -1
+      responses:
+        "200":
+          description: Ordered transcript steps
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversationId, steps]
+                properties:
+                  conversationId:
+                    type: string
+                  steps:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TranscriptStep"
+
+  /api/v1/conversations/{conversationId}/messages:
+    post:
+      summary: Send a user message into an existing conversation
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                  minLength: 1
+                model:
+                  type: string
+                effort:
+                  type: string
+                  enum: [low, medium, high, xhigh, max]
+                attachmentIds:
+                  type: array
+                  items:
+                    type: string
+      responses:
+        "202":
+          description: Message accepted for dispatch
+
+  /api/v1/conversations/{conversationId}/artifacts:
+    get:
+      summary: List artifacts and overview items produced by a conversation
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      responses:
+        "200":
+          description: Overview & artifact manifest
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationOverview"
+
+  /api/v1/conversations/{conversationId}/cancel:
+    post:
+      summary: Cancel an active turn (ACP sessions only)
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      responses:
+        "202":
+          description: Cancel requested
+        "409":
+          description: Engine does not support mid-turn cancel
+
+  /api/v1/conversations/{conversationId}/permissions/{requestId}:
+    post:
+      summary: Respond to an interactive ACP tool permission request
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: requestId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [decision]
+              properties:
+                decision:
+                  type: string
+                  enum: [allow_once, allow_always, deny]
+      responses:
+        "200":
+          description: Decision submitted
+
+  /api/v1/models:
+    get:
+      summary: Dynamically list available models from agy models / ACP
+      responses:
+        "200":
+          description: Available models
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [models]
+                properties:
+                  models:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ModelOption"
+
+  /api/v1/quota:
+    get:
+      summary: Fetch 5-hour and weekly quota usage from agy usage --json
+      responses:
+        "200":
+          description: Quota snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/QuotaSnapshot"
+
+  /api/v1/uploads:
+    post:
+      summary: Stage an image or file attachment from Android for prompt submission
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "201":
+          description: Staged upload metadata
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/StagedUpload"
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+
+  parameters:
+    ConversationId:
+      name: conversationId
+      in: path
+      required: true
+      schema:
+        type: string
+
+  schemas:
+    EngineKind:
+      type: string
+      enum: [live_agy2, acp]
+      default: live_agy2
+
+    RunState:
+      type: string
+      enum: [RUN_STATE_IDLE, RUN_STATE_RUNNING, RUN_STATE_CANCELLING]
+
+    EngineCapabilities:
+      type: object
+      required:
+        [tokenStreaming, canApproveTools, canAnswerQuestions, canCancelTurn, canSteerTurn]
+      properties:
+        tokenStreaming:
+          type: boolean
+        canApproveTools:
+          type: boolean
+        canAnswerQuestions:
+          type: boolean
+        canCancelTurn:
+          type: boolean
+        canSteerTurn:
+          type: boolean
+
+    HealthResponse:
+      type: object
+      required: [status, service, version, protocolVersion, hostMode, engines]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+        service:
+          type: string
+        version:
+          type: string
+        protocolVersion:
+          type: string
+        hostMode:
+          type: string
+          enum: [sidecar, standalone]
+        engines:
+          type: object
+          required: [liveAgy2Ready, acpReady]
+          properties:
+            liveAgy2Ready:
+              type: boolean
+            acpReady:
+              type: boolean
+
+    PairExchangeResponse:
+      type: object
+      required: [deviceId, accessToken, hostName, protocolVersion]
+      properties:
+        deviceId:
+          type: string
+        accessToken:
+          type: string
+        hostName:
+          type: string
+        protocolVersion:
+          type: string
+
+    HostStatus:
+      type: object
+      required: [hostName, advertiseHost, port, hostMode, engines, agyVersion]
+      properties:
+        hostName:
+          type: string
+        advertiseHost:
+          type: string
+        port:
+          type: integer
+        hostMode:
+          type: string
+          enum: [sidecar, standalone]
+        agyVersion:
+          type: string
+          nullable: true
+        engines:
+          type: object
+          required: [liveAgy2Ready, acpReady]
+          properties:
+            liveAgy2Ready:
+              type: boolean
+            acpReady:
+              type: boolean
+
+    ProjectItem:
+      type: object
+      required: [id, name, folders]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        folders:
+          type: array
+          items:
+            type: string
+        isWorkspaceOnly:
+          type: boolean
+          default: false
+
+    ConversationSummary:
+      type: object
+      required: [id, engine, title, runState, updatedAt, capabilities]
+      properties:
+        id:
+          type: string
+        engine:
+          $ref: "#/components/schemas/EngineKind"
+        projectId:
+          type: string
+          nullable: true
+        title:
+          type: string
+        summary:
+          type: string
+          nullable: true
+        runState:
+          $ref: "#/components/schemas/RunState"
+        pinned:
+          type: boolean
+          default: false
+        starred:
+          type: boolean
+          default: false
+        archived:
+          type: boolean
+          default: false
+        createdAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+        capabilities:
+          $ref: "#/components/schemas/EngineCapabilities"
+
+    ToolCallItem:
+      type: object
+      required: [name, status]
+      properties:
+        id:
+          type: string
+          nullable: true
+        name:
+          type: string
+        summary:
+          type: string
+          nullable: true
+        argsJson:
+          type: string
+          nullable: true
+        outputPreview:
+          type: string
+          nullable: true
+        status:
+          type: string
+          enum: [running, done, error]
+
+    TranscriptStep:
+      type: object
+      required: [stepIndex, role, type, status, createdAt]
+      properties:
+        stepIndex:
+          type: integer
+        role:
+          type: string
+          enum: [user, assistant, tool, system]
+        type:
+          type: string
+        status:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        model:
+          type: string
+          nullable: true
+        content:
+          type: string
+          nullable: true
+        thinking:
+          type: string
+          nullable: true
+        toolCalls:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolCallItem"
+
+    ArtifactItem:
+      type: object
+      required: [path, name, sizeBytes, updatedAt]
+      properties:
+        path:
+          type: string
+        name:
+          type: string
+        mimeType:
+          type: string
+          nullable: true
+        sizeBytes:
+          type: integer
+        updatedAt:
+          type: string
+          format: date-time
+
+    ConversationOverview:
+      type: object
+      required: [conversationId, artifacts, modifiedFiles, subagents]
+      properties:
+        conversationId:
+          type: string
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArtifactItem"
+        modifiedFiles:
+          type: array
+          items:
+            type: string
+        subagents:
+          type: array
+          items:
+            type: object
+            required: [id, role, status]
+            properties:
+              id:
+                type: string
+              role:
+                type: string
+              status:
+                type: string
+
+    ModelOption:
+      type: object
+      required: [id, displayName]
+      properties:
+        id:
+          type: string
+        displayName:
+          type: string
+        availableOnLiveAgy2:
+          type: boolean
+          default: true
+        availableOnAcp:
+          type: boolean
+          default: true
+
+    QuotaBucket:
+      type: object
+      required: [id, name, window, remainingFraction]
+      properties:
+        id:
+          type: string
+        name:
+          type: string
+        window:
+          type: string
+          enum: [5h, weekly]
+        remainingFraction:
+          type: number
+          minimum: 0
+          maximum: 1
+        resetTime:
+          type: string
+          format: date-time
+          nullable: true
+
+    QuotaSnapshot:
+      type: object
+      required: [fetchedAt, groups]
+      properties:
+        fetchedAt:
+          type: string
+          format: date-time
+        groups:
+          type: array
+          items:
+            type: object
+            required: [name, buckets]
+            properties:
+              name:
+                type: string
+              buckets:
+                type: array
+                items:
+                  $ref: "#/components/schemas/QuotaBucket"
+
+    StagedUpload:
+      type: object
+      required: [uploadId, fileName, mimeType, sizeBytes]
+      properties:
+        uploadId:
+          type: string
+        fileName:
+          type: string
+        mimeType:
+          type: string
+        sizeBytes:
+          type: integer

@@ -1,0 +1,45 @@
+# OS & Editor
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+.idea/
+.vscode/
+*.iml
+
+# Environment & Secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.jks
+*.keystore
+local.properties
+
+# Bridge (Node / TypeScript / pnpm)
+node_modules/
+bridge/dist/
+bridge/coverage/
+bridge/.data/
+bridge/uploads/
+*.tsbuildinfo
+*.log
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/*/build/
+android/captures/
+android/.cxx/
+android/.kotlin/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+
+# Temporary / Runtime
+tmp/
+*.tmp

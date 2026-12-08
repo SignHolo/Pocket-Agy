@@ -1,0 +1,160 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pocket-agy.local/schemas/v1/websocket-events.schema.json",
+  "title": "Pocket Agy WebSocket Events v1",
+  "description": "Cursor-resumable bidirectional WebSocket frame contract between @pocket-agy/bridge and Pocket Agy Android.",
+  "oneOf": [
+    { "$ref": "#/$defs/ClientSubscribe" },
+    { "$ref": "#/$defs/ClientUnsubscribe" },
+    { "$ref": "#/$defs/ClientPing" },
+    { "$ref": "#/$defs/ServerHello" },
+    { "$ref": "#/$defs/ServerPong" },
+    { "$ref": "#/$defs/ServerTranscriptStep" },
+    { "$ref": "#/$defs/ServerConversationState" },
+    { "$ref": "#/$defs/ServerAcpDelta" },
+    { "$ref": "#/$defs/ServerAcpToolCall" },
+    { "$ref": "#/$defs/ServerAcpPermissionRequest" },
+    { "$ref": "#/$defs/ServerAcpElicitationRequest" },
+    { "$ref": "#/$defs/ServerQuotaUpdated" },
+    { "$ref": "#/$defs/ServerError" }
+  ],
+  "$defs": {
+    "ClientSubscribe": {
+      "type": "object",
+      "required": ["type", "conversationId"],
+      "properties": {
+        "type": { "const": "subscribe" },
+        "conversationId": { "type": "string" },
+        "lastSeq": { "type": "integer", "minimum": 0 },
+        "lastStepIndex": { "type": "integer", "minimum": -1 }
+      },
+      "additionalProperties": false
+    },
+    "ClientUnsubscribe": {
+      "type": "object",
+      "required": ["type", "conversationId"],
+      "properties": {
+        "type": { "const": "unsubscribe" },
+        "conversationId": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ClientPing": {
+      "type": "object",
+      "required": ["type", "ts"],
+      "properties": {
+        "type": { "const": "ping" },
+        "ts": { "type": "integer" }
+      },
+      "additionalProperties": false
+    },
+    "ServerHello": {
+      "type": "object",
+      "required": ["type", "protocolVersion", "hostMode", "serverTime"],
+      "properties": {
+        "type": { "const": "hello" },
+        "protocolVersion": { "type": "string" },
+        "hostMode": { "enum": ["sidecar", "standalone"] },
+        "serverTime": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ServerPong": {
+      "type": "object",
+      "required": ["type", "ts"],
+      "properties": {
+        "type": { "const": "pong" },
+        "ts": { "type": "integer" }
+      }
+    },
+    "ServerTranscriptStep": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "step"],
+      "properties": {
+        "type": { "const": "transcript.step" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "step": { "type": "object" }
+      }
+    },
+    "ServerConversationState": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "runState", "updatedAt"],
+      "properties": {
+        "type": { "const": "conversation.state" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "runState": { "enum": ["RUN_STATE_IDLE", "RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"] },
+        "title": { "type": ["string", "null"] },
+        "awaitingDesktopInput": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ServerAcpDelta": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "channel", "delta"],
+      "properties": {
+        "type": { "const": "acp.delta" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "channel": { "enum": ["text", "thinking"] },
+        "delta": { "type": "string" }
+      }
+    },
+    "ServerAcpToolCall": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "toolCallId", "name", "status"],
+      "properties": {
+        "type": { "const": "acp.tool_call" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "toolCallId": { "type": "string" },
+        "name": { "type": "string" },
+        "status": { "enum": ["running", "done", "error"] },
+        "summary": { "type": ["string", "null"] },
+        "diffPreview": { "type": ["string", "null"] }
+      }
+    },
+    "ServerAcpPermissionRequest": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "requestId", "toolName", "summary"],
+      "properties": {
+        "type": { "const": "acp.permission_request" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "toolName": { "type": "string" },
+        "summary": { "type": "string" },
+        "commandOrPath": { "type": ["string", "null"] }
+      }
+    },
+    "ServerAcpElicitationRequest": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "requestId", "questions"],
+      "properties": {
+        "type": { "const": "acp.elicitation_request" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "requestId": { "type": "string" },
+        "questions": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "ServerQuotaUpdated": {
+      "type": "object",
+      "required": ["type", "quota"],
+      "properties": {
+        "type": { "const": "quota.updated" },
+        "quota": { "type": "object" }
+      }
+    },
+    "ServerError": {
+      "type": "object",
+      "required": ["type", "code", "message"],
+      "properties": {
+        "type": { "const": "error" },
+        "code": { "type": "string" },
+        "message": { "type": "string" },
+        "conversationId": { "type": ["string", "null"] }
+      }
+    }
+  }
+}

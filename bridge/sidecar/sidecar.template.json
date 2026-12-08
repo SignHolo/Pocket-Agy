@@ -1,0 +1,13 @@
+{
+  "display_name": "Pocket Agy Bridge",
+  "description": "Local-first LAN/tunnel bridge connecting Pocket Agy Android to live Antigravity 2.0.",
+  "command": "node",
+  "args": ["__BRIDGE_ENTRYPOINT__"],
+  "restart_policy": "always",
+  "env": {
+    "POCKET_AGY_HOST": "0.0.0.0",
+    "POCKET_AGY_ADVERTISE_HOST": "192.168.1.6",
+    "POCKET_AGY_PORT": "7842",
+    "POCKET_AGY_LOG_LEVEL": "info"
+  }
+}
