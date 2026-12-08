@@ -108,9 +108,9 @@ class WsFramesTest {
 
         val unknownFrame = decodeServerFrame(
             json,
-            """{"type":"acp.delta","seq":9,"conversationId":"conv-2","channel":"text","delta":"hi"}""",
+            """{"type":"future.experimental_event","seq":9}""",
         ) as ServerFrame.Unknown
-        assertEquals("acp.delta", unknownFrame.type)
+        assertEquals("future.experimental_event", unknownFrame.type)
 
         assertNull(decodeServerFrame(json, "not-json"))
         assertNull(decodeServerFrame(json, """{"seq":1}"""))
