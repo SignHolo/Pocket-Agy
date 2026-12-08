@@ -43,3 +43,4 @@ android/.kotlin/
 # Temporary / Runtime
 tmp/
 *.tmp
+.crowd-control/

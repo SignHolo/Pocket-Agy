@@ -1,15 +1,42 @@
 import os from "node:os";
+import path from "node:path";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import QRCode from "qrcode";
 import { z } from "zod";
 import { PairingManager } from "./auth/pairing.js";
 import type { BridgeConfig } from "./config.js";
 import { AcpEngine } from "./engines/acp/index.js";
-import { LiveAgy2Engine } from "./engines/liveAgy2/index.js";
+import { formatMessageWithAttachments } from "./engines/liveAgy2/agentApiRunner.js";
+import {
+  listConversationOverview,
+  readArtifactFile,
+} from "./engines/liveAgy2/artifactReader.js";
+import {
+  ConversationServiceError,
+  redactSecret,
+} from "./engines/liveAgy2/conversationClient.js";
+import {
+  AgentApiError,
+  LiveAgy2Engine,
+  LiveAgy2NotReadyError,
+} from "./engines/liveAgy2/index.js";
+import {
+  assertSafeConversationId,
+  readTranscript,
+} from "./engines/liveAgy2/transcriptReader.js";
+import { AgyCliService } from "./services/agyCliService.js";
 import { loadProjects } from "./services/projectRegistry.js";
+import {
+  UploadStore,
+  UploadTooLargeError,
+  UploadValidationError,
+} from "./services/uploadStore.js";
+import { StreamHub } from "./ws/streamHub.js";
+
+const DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const pairExchangeBodySchema = z.object({
   pin: z.string().regex(/^\d{6}$/),
@@ -17,14 +44,110 @@ const pairExchangeBodySchema = z.object({
   platform: z.literal("android").default("android"),
 });
 
+const deviceIdParamSchema = z.object({
+  deviceId: z.string().trim().min(1),
+});
+
+const conversationIdParamSchema = z.object({
+  conversationId: z.string().min(1),
+});
+
+const listConversationsQuerySchema = z.object({
+  projectId: z.string().min(1).optional(),
+  engine: z.enum(["live_agy2", "acp"]).optional(),
+  includeArchived: z
+    .union([z.boolean(), z.enum(["true", "false"])])
+    .transform((val) => (typeof val === "boolean" ? val : val === "true"))
+    .optional(),
+  pageSize: z.coerce.number().int().min(1).max(100).optional(),
+  pageToken: z.string().min(1).optional(),
+});
+
+const createConversationBodySchema = z.object({
+  engine: z.enum(["live_agy2", "acp"]).default("live_agy2"),
+  projectId: z.string().min(1).optional(),
+  title: z.string().min(1).optional(),
+  model: z.string().min(1).optional(),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+  prompt: z.string().optional(),
+  attachmentIds: z.array(z.string().min(1)).optional(),
+});
+
+const updateConversationBodySchema = z.object({
+  title: z.string().optional(),
+  pinned: z.boolean().optional(),
+  starred: z.boolean().optional(),
+  archived: z.boolean().optional(),
+});
+
+const transcriptQuerySchema = z.object({
+  afterStepIndex: z.coerce.number().int().min(-1).default(-1),
+});
+
+const sendMessageBodySchema = z.object({
+  content: z.string().refine((val) => val.trim().length > 0, {
+    message: "Message content must not be empty.",
+  }),
+  model: z.string().min(1).optional(),
+  effort: z.enum(["low", "medium", "high", "xhigh", "max"]).optional(),
+  attachmentIds: z.array(z.string().min(1)).optional(),
+});
+
+const artifactContentQuerySchema = z.object({
+  path: z.string().min(1),
+});
+
+export interface ServerDeps {
+  readonly pairing?: PairingManager | undefined;
+  readonly liveEngine?: LiveAgy2Engine | undefined;
+  readonly acpEngine?: AcpEngine | undefined;
+  readonly uploadStore?: UploadStore | undefined;
+  readonly agyCli?: AgyCliService | undefined;
+  readonly pollIntervalMs?: number | undefined;
+}
+
 export interface ServerContext {
   readonly app: FastifyInstance;
   readonly pairing: PairingManager;
   readonly liveEngine: LiveAgy2Engine;
   readonly acpEngine: AcpEngine;
+  readonly uploadStore: UploadStore;
+  readonly agyCli: AgyCliService;
+  readonly streamHub: StreamHub;
 }
 
-export async function createServer(config: BridgeConfig): Promise<ServerContext> {
+function sendValidationError(
+  reply: FastifyReply,
+  code: string,
+  error: z.ZodError,
+) {
+  return reply.code(400).send({
+    error: code,
+    message: "Request validation failed.",
+    issues: error.flatten(),
+  });
+}
+
+function parseSafeConversationId(rawId: unknown): string {
+  const parsed = conversationIdParamSchema.parse({ conversationId: rawId });
+  assertSafeConversationId(parsed.conversationId);
+  return parsed.conversationId;
+}
+
+function isPathValidationMessage(message: string): boolean {
+  return (
+    message.startsWith("Invalid conversationId:") ||
+    message.startsWith("Invalid artifact path:") ||
+    message.startsWith("Forbidden artifact path:") ||
+    message.startsWith("Artifact path escapes") ||
+    message.startsWith("Artifact path is not a regular file:")
+  );
+}
+
+export async function createServer(
+  config: BridgeConfig,
+  deps: ServerDeps = {},
+): Promise<ServerContext> {
   const app = Fastify({
     logger: {
       level: config.logLevel,
@@ -34,15 +157,129 @@ export async function createServer(config: BridgeConfig): Promise<ServerContext>
   await app.register(cors, { origin: true });
   await app.register(multipart, {
     limits: {
-      fileSize: 25 * 1024 * 1024,
+      fileSize: DEFAULT_MAX_UPLOAD_BYTES,
       files: 5,
     },
   });
   await app.register(websocket);
 
-  const pairing = new PairingManager();
-  const liveEngine = new LiveAgy2Engine(config);
-  const acpEngine = new AcpEngine();
+  const pairing =
+    deps.pairing ??
+    new PairingManager({
+      storageFilePath: path.join(config.dataDir, "devices.json"),
+    });
+  const liveEngine = deps.liveEngine ?? new LiveAgy2Engine(config);
+  const acpEngine = deps.acpEngine ?? new AcpEngine();
+  const uploadStore =
+    deps.uploadStore ?? new UploadStore({ uploadsDir: config.uploadsDir });
+  const agyCli = deps.agyCli ?? new AgyCliService();
+  const streamHub = new StreamHub({
+    protocolVersion: config.protocolVersion,
+    hostMode: config.hostMode,
+    brainDir: config.antigravityBrainDir,
+    liveEngine,
+    pollIntervalMs: deps.pollIntervalMs,
+  });
+
+  const redact = (text: string): string =>
+    redactSecret(text, config.antigravityCsrfToken ?? "");
+
+  app.addHook("onClose", async () => {
+    streamHub.closeAll();
+  });
+
+  app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof LiveAgy2NotReadyError) {
+      return reply.code(503).send({
+        error: "LIVE_AGY2_NOT_READY",
+        message: redact(error.message),
+      });
+    }
+
+    if (error instanceof ConversationServiceError) {
+      if (error.statusCode === 404 || error.code === "not_found") {
+        return reply.code(404).send({
+          error: "NOT_FOUND",
+          message: redact(error.message),
+        });
+      }
+      if (error.statusCode === 400 || error.code === "invalid_argument") {
+        return reply.code(400).send({
+          error: "BAD_REQUEST",
+          message: redact(error.message),
+        });
+      }
+      const status =
+        error.statusCode && error.statusCode >= 400 && error.statusCode < 600
+          ? error.statusCode
+          : 502;
+      return reply.code(status).send({
+        error: "CONVERSATION_SERVICE_ERROR",
+        message: redact(error.message),
+      });
+    }
+
+    if (error instanceof AgentApiError) {
+      return reply.code(502).send({
+        error: "AGENT_API_ERROR",
+        message: redact(error.message),
+      });
+    }
+
+    if (error instanceof UploadValidationError) {
+      return reply.code(400).send({
+        error: "INVALID_UPLOAD",
+        message: redact(error.message),
+      });
+    }
+
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    const errObj = (error && typeof error === "object" ? error : {}) as {
+      code?: unknown;
+      statusCode?: unknown;
+      message?: unknown;
+    };
+
+    if (
+      error instanceof UploadTooLargeError ||
+      errObj.code === "FST_REQ_FILE_TOO_LARGE" ||
+      errObj.statusCode === 413
+    ) {
+      return reply.code(413).send({
+        error: "UPLOAD_TOO_LARGE",
+        message: redact(errorMessage),
+      });
+    }
+
+    if (error instanceof z.ZodError) {
+      return sendValidationError(reply, "VALIDATION_ERROR", error);
+    }
+
+    if (errObj.code === "ENOENT") {
+      return reply.code(404).send({
+        error: "NOT_FOUND",
+        message: "Requested resource was not found.",
+      });
+    }
+
+    if (isPathValidationMessage(errorMessage)) {
+      return reply.code(400).send({
+        error: "INVALID_PATH",
+        message: redact(errorMessage),
+      });
+    }
+
+    const rawStatus =
+      typeof errObj.statusCode === "number" ? errObj.statusCode : 500;
+    const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    return reply.code(status).send({
+      error: status >= 500 ? "INTERNAL_ERROR" : "BAD_REQUEST",
+      message:
+        status >= 500
+          ? "Internal bridge error."
+          : redact(errorMessage || "Bad request."),
+    });
+  });
 
   app.get("/health", async () => ({
     status: "ok",
@@ -60,7 +297,7 @@ export async function createServer(config: BridgeConfig): Promise<ServerContext>
     const challenge = pairing.getOrCreateChallenge();
     const baseUrl =
       config.publicUrl ?? `http://${config.advertiseHost}:${config.port}`;
-    const pairingUri = `pocketagy://pair?host=${encodeURIComponent(baseUrl)}&pin=${challenge.pin}`;
+    const pairingUri = pairing.buildPairingUri(baseUrl, challenge);
     const qrDataUrl = await QRCode.toDataURL(pairingUri, {
       margin: 2,
       width: 280,
@@ -106,7 +343,10 @@ export async function createServer(config: BridgeConfig): Promise<ServerContext>
       });
     }
 
-    const result = pairing.exchangePin(parsed.data.pin, parsed.data.deviceName);
+    const result = await pairing.exchangePinAndPersist(
+      parsed.data.pin,
+      parsed.data.deviceName,
+    );
     if (!result) {
       return reply.code(401).send({
         error: "INVALID_OR_EXPIRED_PIN",
@@ -133,29 +373,333 @@ export async function createServer(config: BridgeConfig): Promise<ServerContext>
       }
     });
 
-    authed.get("/api/v1/status", async () => ({
-      hostName: os.hostname(),
-      advertiseHost: config.advertiseHost,
-      port: config.port,
-      hostMode: config.hostMode,
-      agyVersion: null,
-      engines: {
-        liveAgy2Ready: liveEngine.isReady(),
-        acpReady: acpEngine.isReady(),
-      },
+    authed.get("/api/v1/status", async () => {
+      const agyVersion = await agyCli.getAgyVersion().catch(() => null);
+      return {
+        hostName: os.hostname(),
+        advertiseHost: config.advertiseHost,
+        port: config.port,
+        hostMode: config.hostMode,
+        agyVersion,
+        engines: {
+          liveAgy2Ready: liveEngine.isReady(),
+          acpReady: acpEngine.isReady(),
+        },
+      };
+    });
+
+    authed.get("/api/v1/devices", async () => ({
+      devices: pairing.listDevices(),
     }));
+
+    authed.delete("/api/v1/devices/:deviceId", async (request, reply) => {
+      const parsed = deviceIdParamSchema.safeParse(request.params);
+      if (!parsed.success) {
+        return sendValidationError(reply, "INVALID_DEVICE_ID", parsed.error);
+      }
+
+      const revoked = await pairing.revokeDevice(parsed.data.deviceId);
+      if (!revoked) {
+        return reply.code(404).send({
+          error: "DEVICE_NOT_FOUND",
+          message: "Paired device was not found.",
+        });
+      }
+
+      return reply.code(204).send();
+    });
 
     authed.get("/api/v1/projects", async () => {
       const projects = await loadProjects(config.projectsDir);
       return { projects };
     });
 
-    authed.get("/api/v1/conversations", async () => {
-      const live = await liveEngine.listConversations();
+    authed.get("/api/v1/conversations", async (request, reply) => {
+      const parsed = listConversationsQuerySchema.safeParse(request.query);
+      if (!parsed.success) {
+        return sendValidationError(reply, "INVALID_QUERY", parsed.error);
+      }
+
+      const query = parsed.data;
+      if (query.engine === "acp") {
+        return acpEngine.listConversations();
+      }
+
+      const live = await liveEngine.listConversations({
+        projectId: query.projectId,
+        includeArchived: query.includeArchived,
+        pageSize: query.pageSize,
+        pageToken: query.pageToken,
+      });
       return {
         conversations: live.conversations,
         nextPageToken: live.nextPageToken,
       };
+    });
+
+    authed.post("/api/v1/conversations", async (request, reply) => {
+      const parsed = createConversationBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        return sendValidationError(
+          reply,
+          "INVALID_CONVERSATION_BODY",
+          parsed.error,
+        );
+      }
+
+      const body = parsed.data;
+      if (body.engine === "acp") {
+        return reply.code(409).send({
+          error: "UNSUPPORTED_BY_ENGINE",
+          message: "Interactive ACP sessions are not enabled in Phase 1.",
+        });
+      }
+
+      let prompt = body.prompt;
+      if (body.attachmentIds && body.attachmentIds.length > 0) {
+        const attachmentPaths: string[] = [];
+        for (const uploadId of body.attachmentIds) {
+          const record = uploadStore.get(uploadId);
+          if (!record) {
+            return reply.code(400).send({
+              error: "UNKNOWN_ATTACHMENT",
+              message: `Staged attachment '${uploadId}' was not found.`,
+            });
+          }
+          attachmentPaths.push(record.localPath);
+        }
+        prompt =
+          prompt && prompt.trim().length > 0
+            ? formatMessageWithAttachments(prompt, attachmentPaths)
+            : formatMessageWithAttachments(
+                "Attached files for context:",
+                attachmentPaths,
+              );
+      }
+
+      const created = await liveEngine.createConversation({
+        projectId: body.projectId,
+        title: body.title,
+        model: body.model,
+        prompt,
+      });
+      return reply.code(201).send(created);
+    });
+
+    authed.get("/api/v1/conversations/:conversationId", async (request) => {
+      const { conversationId } = request.params as { conversationId: string };
+      const safeId = parseSafeConversationId(conversationId);
+      return liveEngine.getConversation(safeId);
+    });
+
+    authed.patch(
+      "/api/v1/conversations/:conversationId",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+
+        const parsed = updateConversationBodySchema.safeParse(request.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_CONVERSATION_UPDATE",
+            parsed.error,
+          );
+        }
+
+        return liveEngine.updateConversation(safeId, parsed.data);
+      },
+    );
+
+    authed.delete(
+      "/api/v1/conversations/:conversationId",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+        await liveEngine.deleteConversation(safeId);
+        return reply.code(204).send();
+      },
+    );
+
+    authed.get(
+      "/api/v1/conversations/:conversationId/transcript",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+
+        const parsedQuery = transcriptQuerySchema.safeParse(request.query);
+        if (!parsedQuery.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_TRANSCRIPT_QUERY",
+            parsedQuery.error,
+          );
+        }
+
+        const steps = await readTranscript(
+          config.antigravityBrainDir,
+          safeId,
+          parsedQuery.data.afterStepIndex,
+        );
+        return {
+          conversationId: safeId,
+          steps,
+        };
+      },
+    );
+
+    authed.post(
+      "/api/v1/conversations/:conversationId/messages",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+
+        const parsed = sendMessageBodySchema.safeParse(request.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_MESSAGE_BODY",
+            parsed.error,
+          );
+        }
+
+        const attachmentPaths: string[] = [];
+        for (const uploadId of parsed.data.attachmentIds ?? []) {
+          const record = uploadStore.get(uploadId);
+          if (!record) {
+            return reply.code(400).send({
+              error: "UNKNOWN_ATTACHMENT",
+              message: `Staged attachment '${uploadId}' was not found.`,
+            });
+          }
+          attachmentPaths.push(record.localPath);
+        }
+
+        await liveEngine.sendMessage({
+          conversationId: safeId,
+          content: parsed.data.content,
+          model: parsed.data.model,
+          attachmentPaths:
+            attachmentPaths.length > 0 ? attachmentPaths : undefined,
+        });
+
+        return reply.code(202).send({
+          accepted: true,
+          conversationId: safeId,
+        });
+      },
+    );
+
+    authed.get(
+      "/api/v1/conversations/:conversationId/artifacts",
+      async (request) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+        const steps = await readTranscript(config.antigravityBrainDir, safeId);
+        return listConversationOverview(
+          config.antigravityBrainDir,
+          safeId,
+          steps,
+        );
+      },
+    );
+
+    authed.get(
+      "/api/v1/conversations/:conversationId/artifacts/content",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        const safeId = parseSafeConversationId(conversationId);
+
+        const parsedQuery = artifactContentQuerySchema.safeParse(request.query);
+        if (!parsedQuery.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_ARTIFACT_QUERY",
+            parsedQuery.error,
+          );
+        }
+
+        const artifact = await readArtifactFile(
+          config.antigravityBrainDir,
+          safeId,
+          parsedQuery.data.path,
+        );
+        return reply.header("Content-Type", artifact.mimeType).send(artifact.content);
+      },
+    );
+
+    authed.post(
+      "/api/v1/conversations/:conversationId/cancel",
+      async (request, reply) => {
+        const { conversationId } = request.params as { conversationId: string };
+        parseSafeConversationId(conversationId);
+        return reply.code(409).send({
+          error: "UNSUPPORTED_BY_ENGINE",
+          message: "Mid-turn cancel is not supported by the live_agy2 engine.",
+        });
+      },
+    );
+
+    authed.get("/api/v1/models", async (_request, reply) => {
+      try {
+        const models = await agyCli.listModels();
+        return { models };
+      } catch (err) {
+        return reply.code(502).send({
+          error: "AGY_CLI_ERROR",
+          message:
+            err instanceof Error
+              ? redact(err.message)
+              : "Failed to list models via agy CLI.",
+        });
+      }
+    });
+
+    authed.get("/api/v1/quota", async (_request, reply) => {
+      try {
+        return await agyCli.getQuota();
+      } catch (err) {
+        return reply.code(502).send({
+          error: "AGY_CLI_ERROR",
+          message:
+            err instanceof Error
+              ? redact(err.message)
+              : "Failed to fetch quota via agy CLI.",
+        });
+      }
+    });
+
+    authed.post("/api/v1/uploads", async (request, reply) => {
+      const file = await request.file();
+      if (!file) {
+        return reply.code(400).send({
+          error: "MISSING_FILE",
+          message: "Multipart form field 'file' is required.",
+        });
+      }
+
+      const record = await uploadStore.saveStream({
+        fileName: file.filename || "upload.bin",
+        mimeType: file.mimetype || "application/octet-stream",
+        stream: file.file,
+      });
+
+      if (file.file.truncated) {
+        await uploadStore.remove(record.uploadId);
+        return reply.code(413).send({
+          error: "UPLOAD_TOO_LARGE",
+          message: `Upload exceeds maximum allowed size of ${DEFAULT_MAX_UPLOAD_BYTES} bytes.`,
+        });
+      }
+
+      await uploadStore.pruneExpired().catch(() => undefined);
+
+      return reply.code(201).send({
+        uploadId: record.uploadId,
+        fileName: record.fileName,
+        mimeType: record.mimeType,
+        sizeBytes: record.sizeBytes,
+      });
     });
   });
 
@@ -166,32 +710,16 @@ export async function createServer(config: BridgeConfig): Promise<ServerContext>
       return;
     }
 
-    socket.send(
-      JSON.stringify({
-        type: "hello",
-        protocolVersion: config.protocolVersion,
-        hostMode: config.hostMode,
-        serverTime: new Date().toISOString(),
-      }),
-    );
-
-    socket.on("message", (raw: { toString(): string }) => {
-      try {
-        const msg = JSON.parse(raw.toString()) as { type?: string; ts?: number };
-        if (msg.type === "ping" && typeof msg.ts === "number") {
-          socket.send(JSON.stringify({ type: "pong", ts: msg.ts }));
-        }
-      } catch {
-        socket.send(
-          JSON.stringify({
-            type: "error",
-            code: "INVALID_JSON",
-            message: "Malformed WebSocket JSON frame.",
-          }),
-        );
-      }
-    });
+    streamHub.attach(socket);
   });
 
-  return { app, pairing, liveEngine, acpEngine };
+  return {
+    app,
+    pairing,
+    liveEngine,
+    acpEngine,
+    uploadStore,
+    agyCli,
+    streamHub,
+  };
 }

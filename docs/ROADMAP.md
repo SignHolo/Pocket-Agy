@@ -21,20 +21,21 @@ This roadmap sequences development from our verified **Phase 0 scaffold** throug
 **Goal**: Make `http://192.168.1.6:7842` a rock-solid, Sidecar-managed gateway to your live Antigravity 2.0 Desktop App.
 
 1. **Auth & Pairing Hardening**
-   - Persistent SHA-256 device token store in `ANTIGRAVITY_EXECUTABLE_DATA_DIR/devices.json` (with revocation endpoint & device list).
-   - Interactive `/pair` HTML page rendering scannable QR code (`pocketagy://pair?...`) + live rotating 6-digit PIN with 5-minute TTL.
-   - mDNS/Bonjour advertisement (`_pocket-agy._tcp.local`) for zero-config LAN discovery.
+   - [x] Persistent SHA-256 device token store in `ANTIGRAVITY_EXECUTABLE_DATA_DIR/devices.json` (with revocation endpoint & device list).
+   - [x] Interactive `/pair` HTML page rendering scannable QR code (`pocketagy://pair?...`) + live rotating 6-digit PIN with 5-minute TTL.
+   - [ ] mDNS/Bonjour advertisement (`_pocket-agy._tcp.local`) for zero-config LAN discovery *(deferred — pinned `192.168.1.6:7842` / QR scan used directly for now)*.
 2. **Live Antigravity 2.0 Adapter (`LiveAgy2Engine`)**
-   - Full `ConversationService` Connect HTTP+JSON client (`ListConversations`, `GetConversation`, `CreateConversation`, `UpdateConversation`, `DeleteConversation`) with pagination and project grouping.
-   - `agentapi` wrapper for `send-message --as-user --model=<id>` and `get-conversation-metadata`.
-   - Real-time `transcript.jsonl` tailer (`chokidar` + incremental byte-offset JSONL parser) emitting structured `transcript.step` WebSocket frames with cursor resumption (`lastStepIndex`).
-   - Live `runState` poller for subscribed threads (`RUN_STATE_RUNNING` / `RUN_STATE_IDLE` / `RUN_STATE_CANCELLING`).
-   - Read-only Artifact listing & safe content streaming from `~/.gemini/antigravity/brain/<id>/`.
+   - [x] Full `ConversationService` Connect HTTP+JSON client (`ListConversations`, `GetConversation`, `CreateConversation`, `UpdateConversation`, `DeleteConversation`) with pagination and project grouping.
+   - [x] `agentapi` wrapper for `send-message --as-user --model=<id>` and `get-conversation-metadata`.
+   - [x] Real-time `transcript.jsonl` tailer (`fs.watch` + polling fallback + incremental byte-offset JSONL parser) emitting structured `transcript.step` WebSocket frames with cursor resumption (`lastStepIndex`).
+   - [x] Live `runState` poller for subscribed threads (`RUN_STATE_RUNNING` / `RUN_STATE_IDLE` / `RUN_STATE_CANCELLING`).
+   - [x] Read-only Artifact listing & safe content streaming from `~/.gemini/antigravity/brain/<id>/`.
 3. **Metadata, Quota & Uploads**
-   - Dynamic `agy models` parser + cached `agy usage --json` (5h & weekly buckets).
-   - Multipart upload staging endpoint (`POST /api/v1/uploads`) with MIME/size validation and per-conversation cleanup.
+   - [x] Dynamic `agy models` parser + cached `agy usage --json` (5h & weekly buckets).
+   - [x] Multipart upload staging endpoint (`POST /api/v1/uploads`) with MIME/size validation and TTL expiry pruning.
 4. **Verification**
-   - Comprehensive Vitest unit + integration tests with mocked `ConversationService`, `transcript.jsonl`, and pairing flows, plus live Sidecar smoke test on `192.168.1.6`.
+   - [x] Comprehensive Vitest unit + integration tests with mocked `ConversationService`, `transcript.jsonl`, and pairing flows.
+   - [ ] Live Sidecar smoke test on `192.168.1.6` *(pending live Antigravity Desktop Sidecar session)*.
 
 ---
 
