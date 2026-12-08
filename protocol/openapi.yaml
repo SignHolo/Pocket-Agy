@@ -405,6 +405,31 @@ paths:
         "200":
           description: Decision submitted
 
+  /api/v1/conversations/{conversationId}/elicitations/{requestId}:
+    post:
+      summary: Respond to an interactive ACP elicitation / ask_question request
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: requestId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [answers]
+              properties:
+                answers:
+                  type: object
+                  additionalProperties: true
+      responses:
+        "200":
+          description: Elicitation response submitted
+
   /api/v1/models:
     get:
       summary: Dynamically list available models from agy models / ACP

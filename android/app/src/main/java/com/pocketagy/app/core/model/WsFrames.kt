@@ -1,8 +1,12 @@
 package com.pocketagy.app.core.model
 
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
@@ -39,6 +43,39 @@ sealed class ServerFrame {
 
     data class QuotaUpdated(
         val quota: QuotaSnapshot,
+    ) : ServerFrame()
+
+    data class AcpDeltaFrame(
+        val seq: Long,
+        val conversationId: String,
+        val channel: String,
+        val delta: String,
+    ) : ServerFrame()
+
+    data class AcpToolCallFrame(
+        val seq: Long,
+        val conversationId: String,
+        val toolCallId: String,
+        val name: String,
+        val status: String,
+        val summary: String? = null,
+        val diffPreview: String? = null,
+    ) : ServerFrame()
+
+    data class AcpPermissionRequestFrame(
+        val seq: Long,
+        val conversationId: String,
+        val requestId: String,
+        val toolName: String,
+        val summary: String,
+        val commandOrPath: String? = null,
+    ) : ServerFrame()
+
+    data class AcpElicitationRequestFrame(
+        val seq: Long,
+        val conversationId: String,
+        val requestId: String,
+        val questions: List<ElicitationQuestion>,
     ) : ServerFrame()
 
     data class ErrorFrame(
@@ -99,6 +136,69 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
                 val quotaElement = obj["quota"] ?: return null
                 val quota = json.decodeFromJsonElement(QuotaSnapshot.serializer(), quotaElement)
                 ServerFrame.QuotaUpdated(quota = quota)
+            }
+
+            "acp.delta" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val channel = obj.stringOrNull("channel") ?: "text"
+                val delta = obj.stringOrNull("delta") ?: return null
+                ServerFrame.AcpDeltaFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    channel = channel,
+                    delta = delta,
+                )
+            }
+
+            "acp.tool_call" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val toolCallId = obj.stringOrNull("toolCallId") ?: return null
+                val name = obj.stringOrNull("name") ?: "tool"
+                val status = obj.stringOrNull("status") ?: "running"
+                ServerFrame.AcpToolCallFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    toolCallId = toolCallId,
+                    name = name,
+                    status = status,
+                    summary = obj.stringOrNull("summary"),
+                    diffPreview = obj.stringOrNull("diffPreview"),
+                )
+            }
+
+            "acp.permission_request" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val requestId = obj.stringOrNull("requestId") ?: return null
+                val toolName = obj.stringOrNull("toolName") ?: "Tool"
+                val summary = obj.stringOrNull("summary") ?: "Allow tool execution?"
+                ServerFrame.AcpPermissionRequestFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    requestId = requestId,
+                    toolName = toolName,
+                    summary = summary,
+                    commandOrPath = obj.stringOrNull("commandOrPath"),
+                )
+            }
+
+            "acp.elicitation_request" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val requestId = obj.stringOrNull("requestId") ?: return null
+                val questionsEl = obj["questions"] ?: return null
+                val questions = json.decodeFromJsonElement(
+                    ListSerializer(ElicitationQuestion.serializer()),
+                    questionsEl,
+                )
+                ServerFrame.AcpElicitationRequestFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    requestId = requestId,
+                    questions = questions,
+                )
             }
 
             "error" -> ServerFrame.ErrorFrame(

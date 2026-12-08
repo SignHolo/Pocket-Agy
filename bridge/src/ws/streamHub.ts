@@ -1,5 +1,10 @@
 import { z } from "zod";
 import type { HostMode } from "../config.js";
+import type {
+  AcpBridgeEvent,
+  AcpElicitationQuestion,
+  AcpEngine,
+} from "../engines/acp/index.js";
 import type { LiveAgy2Engine } from "../engines/liveAgy2/index.js";
 import {
   assertSafeConversationId,
@@ -27,6 +32,7 @@ export interface StreamHubOptions {
   readonly hostMode: HostMode;
   readonly brainDir: string;
   readonly liveEngine?: LiveAgy2Engine | undefined;
+  readonly acpEngine?: AcpEngine | undefined;
   readonly pollIntervalMs?: number | undefined;
 }
 
@@ -86,6 +92,39 @@ type ServerFrame =
       updatedAt: string;
     }
   | {
+      type: "acp.delta";
+      seq: number;
+      conversationId: string;
+      channel: "text" | "thinking";
+      delta: string;
+    }
+  | {
+      type: "acp.tool_call";
+      seq: number;
+      conversationId: string;
+      toolCallId: string;
+      name: string;
+      status: "running" | "done" | "error";
+      summary: string | null;
+      diffPreview: string | null;
+    }
+  | {
+      type: "acp.permission_request";
+      seq: number;
+      conversationId: string;
+      requestId: string;
+      toolName: string;
+      summary: string;
+      commandOrPath: string | null;
+    }
+  | {
+      type: "acp.elicitation_request";
+      seq: number;
+      conversationId: string;
+      requestId: string;
+      questions: readonly AcpElicitationQuestion[];
+    }
+  | {
       type: "error";
       code: string;
       message: string;
@@ -138,15 +177,23 @@ export class StreamHub {
   private readonly hostMode: HostMode;
   private readonly brainDir: string;
   private readonly liveEngine: LiveAgy2Engine | undefined;
+  private readonly acpEngine: AcpEngine | undefined;
   private readonly pollIntervalMs: number;
   private readonly connections = new Set<ConnectionState>();
+  private unsubscribeAcp: (() => void) | null = null;
 
   public constructor(options: StreamHubOptions) {
     this.protocolVersion = options.protocolVersion;
     this.hostMode = options.hostMode;
     this.brainDir = options.brainDir;
     this.liveEngine = options.liveEngine;
+    this.acpEngine = options.acpEngine;
     this.pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    if (this.acpEngine) {
+      this.unsubscribeAcp = this.acpEngine.onEvent((event) => {
+        this.broadcastAcpEvent(event);
+      });
+    }
   }
 
   public attach(socket: StreamSocket): void {
@@ -179,6 +226,8 @@ export class StreamHub {
   }
 
   public closeAll(): void {
+    this.unsubscribeAcp?.();
+    this.unsubscribeAcp = null;
     for (const conn of Array.from(this.connections)) {
       this.teardownConnection(conn);
       try {
@@ -292,6 +341,36 @@ export class StreamHub {
     }
 
     const afterStepIndex = lastStepIndex ?? -1;
+
+    if (this.acpEngine?.hasSession(conversationId)) {
+      const replayed = this.acpEngine.getTranscript(conversationId, afterStepIndex);
+      for (const step of replayed) {
+        if (conn.closed || sub.stopped) {
+          return;
+        }
+        sub.latestStep = step;
+        this.sendFrame(conn, {
+          type: "transcript.step",
+          seq: this.nextSeq(conn),
+          conversationId,
+          step,
+        });
+      }
+      const summary = this.acpEngine.getConversation(conversationId);
+      if (summary && !conn.closed && !sub.stopped) {
+        this.sendFrame(conn, {
+          type: "conversation.state",
+          seq: this.nextSeq(conn),
+          conversationId,
+          runState: summary.runState,
+          title: summary.title,
+          awaitingDesktopInput: false,
+          updatedAt: summary.updatedAt,
+        });
+      }
+      return;
+    }
+
     let allSteps: TranscriptStep[];
     try {
       allSteps = await readTranscript(this.brainDir, conversationId);
@@ -434,6 +513,82 @@ export class StreamHub {
       existing.watcher = null;
     }
     conn.subscriptions.delete(conversationId);
+  }
+
+  private broadcastAcpEvent(event: AcpBridgeEvent): void {
+    for (const conn of this.connections) {
+      if (conn.closed) {
+        continue;
+      }
+      const sub = conn.subscriptions.get(event.conversationId);
+      if (!sub || sub.stopped) {
+        continue;
+      }
+      const seq = this.nextSeq(conn);
+      switch (event.type) {
+        case "transcript.step":
+          sub.latestStep = event.step;
+          this.sendFrame(conn, {
+            type: "transcript.step",
+            seq,
+            conversationId: event.conversationId,
+            step: event.step,
+          });
+          break;
+        case "conversation.state":
+          this.sendFrame(conn, {
+            type: "conversation.state",
+            seq,
+            conversationId: event.conversationId,
+            runState: event.runState,
+            title: event.title,
+            awaitingDesktopInput: event.awaitingDesktopInput,
+            updatedAt: event.updatedAt,
+          });
+          break;
+        case "acp.delta":
+          this.sendFrame(conn, {
+            type: "acp.delta",
+            seq,
+            conversationId: event.conversationId,
+            channel: event.channel,
+            delta: event.delta,
+          });
+          break;
+        case "acp.tool_call":
+          this.sendFrame(conn, {
+            type: "acp.tool_call",
+            seq,
+            conversationId: event.conversationId,
+            toolCallId: event.toolCallId,
+            name: event.name,
+            status: event.status,
+            summary: event.summary,
+            diffPreview: event.diffPreview,
+          });
+          break;
+        case "acp.permission_request":
+          this.sendFrame(conn, {
+            type: "acp.permission_request",
+            seq,
+            conversationId: event.conversationId,
+            requestId: event.requestId,
+            toolName: event.toolName,
+            summary: event.summary,
+            commandOrPath: event.commandOrPath,
+          });
+          break;
+        case "acp.elicitation_request":
+          this.sendFrame(conn, {
+            type: "acp.elicitation_request",
+            seq,
+            conversationId: event.conversationId,
+            requestId: event.requestId,
+            questions: event.questions,
+          });
+          break;
+      }
+    }
   }
 
   private teardownConnection(conn: ConnectionState): void {

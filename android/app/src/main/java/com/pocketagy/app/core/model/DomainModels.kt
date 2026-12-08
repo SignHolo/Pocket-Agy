@@ -2,6 +2,7 @@ package com.pocketagy.app.core.model
 
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonElement
 
 @Serializable
 enum class EngineKind {
@@ -270,4 +271,22 @@ data class StagedUpload(
 data class ApiError(
     val error: String,
     val message: String? = null,
+)
+
+@Serializable
+data class PermissionDecisionRequest(
+    val decision: String,
+)
+
+@Serializable
+data class ElicitationQuestion(
+    val id: String = "answer",
+    val question: String = "",
+    val options: List<String> = emptyList(),
+    val isMultiSelect: Boolean = false,
+)
+
+@Serializable
+data class ElicitationAnswerRequest(
+    val answers: Map<String, JsonElement> = emptyMap(),
 )

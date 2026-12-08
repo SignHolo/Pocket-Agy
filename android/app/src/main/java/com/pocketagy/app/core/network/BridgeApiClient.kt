@@ -6,12 +6,14 @@ import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.ConversationsResponse
 import com.pocketagy.app.core.model.CreateConversationRequest
 import com.pocketagy.app.core.model.DevicesResponse
+import com.pocketagy.app.core.model.ElicitationAnswerRequest
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.HealthResponse
 import com.pocketagy.app.core.model.HostStatus
 import com.pocketagy.app.core.model.ModelsResponse
 import com.pocketagy.app.core.model.PairExchangeRequest
 import com.pocketagy.app.core.model.PairExchangeResponse
+import com.pocketagy.app.core.model.PermissionDecisionRequest
 import com.pocketagy.app.core.model.ProjectsResponse
 import com.pocketagy.app.core.model.QuotaSnapshot
 import com.pocketagy.app.core.model.SendMessageRequest
@@ -312,6 +314,57 @@ class BridgeApiClient(
                 .post(ByteArray(0).toRequestBody(null))
                 .build(),
         )
+
+    suspend fun respondToPermission(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        requestId: String,
+        decision: String,
+    ): Result<Unit> {
+        val payload = json.encodeToString(
+            PermissionDecisionRequest.serializer(),
+            PermissionDecisionRequest(decision = decision),
+        )
+        val url = urlBuilder(
+            baseUrl,
+            "api",
+            "v1",
+            "conversations",
+            conversationId,
+            "permissions",
+            requestId,
+        ).build()
+        return executeEmpty(
+            request = authedBuilder(url, accessToken)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build(),
+        )
+    }
+
+    suspend fun respondToElicitation(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        requestId: String,
+        body: ElicitationAnswerRequest,
+    ): Result<Unit> {
+        val payload = json.encodeToString(ElicitationAnswerRequest.serializer(), body)
+        val url = urlBuilder(
+            baseUrl,
+            "api",
+            "v1",
+            "conversations",
+            conversationId,
+            "elicitations",
+            requestId,
+        ).build()
+        return executeEmpty(
+            request = authedBuilder(url, accessToken)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build(),
+        )
+    }
 
     suspend fun listModels(
         baseUrl: String,

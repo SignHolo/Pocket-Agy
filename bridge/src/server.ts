@@ -8,7 +8,11 @@ import QRCode from "qrcode";
 import { z } from "zod";
 import { PairingManager } from "./auth/pairing.js";
 import type { BridgeConfig } from "./config.js";
-import { AcpEngine } from "./engines/acp/index.js";
+import {
+  AcpEngine,
+  AcpNotFoundError,
+  type AcpAttachmentInput,
+} from "./engines/acp/index.js";
 import { formatMessageWithAttachments } from "./engines/liveAgy2/agentApiRunner.js";
 import {
   listConversationOverview,
@@ -97,6 +101,14 @@ const artifactContentQuerySchema = z.object({
   path: z.string().min(1),
 });
 
+const permissionDecisionBodySchema = z.object({
+  decision: z.enum(["allow_once", "allow_always", "deny"]),
+});
+
+const elicitationAnswerBodySchema = z.object({
+  answers: z.record(z.unknown()),
+});
+
 export interface ServerDeps {
   readonly pairing?: PairingManager | undefined;
   readonly liveEngine?: LiveAgy2Engine | undefined;
@@ -169,7 +181,8 @@ export async function createServer(
       storageFilePath: path.join(config.dataDir, "devices.json"),
     });
   const liveEngine = deps.liveEngine ?? new LiveAgy2Engine(config);
-  const acpEngine = deps.acpEngine ?? new AcpEngine();
+  const acpEngine =
+    deps.acpEngine ?? new AcpEngine({ projectsDir: config.projectsDir });
   const uploadStore =
     deps.uploadStore ?? new UploadStore({ uploadsDir: config.uploadsDir });
   const agyCli = deps.agyCli ?? new AgyCliService();
@@ -178,6 +191,7 @@ export async function createServer(
     hostMode: config.hostMode,
     brainDir: config.antigravityBrainDir,
     liveEngine,
+    acpEngine,
     pollIntervalMs: deps.pollIntervalMs,
   });
 
@@ -186,9 +200,17 @@ export async function createServer(
 
   app.addHook("onClose", async () => {
     streamHub.closeAll();
+    acpEngine.close();
   });
 
   app.setErrorHandler((error, _request, reply) => {
+    if (error instanceof AcpNotFoundError) {
+      return reply.code(404).send({
+        error: "NOT_FOUND",
+        message: redact(error.message),
+      });
+    }
+
     if (error instanceof LiveAgy2NotReadyError) {
       return reply.code(503).send({
         error: "LIVE_AGY2_NOT_READY",
@@ -422,7 +444,38 @@ export async function createServer(
 
       const query = parsed.data;
       if (query.engine === "acp") {
-        return acpEngine.listConversations();
+        return acpEngine.listConversations({
+          projectId: query.projectId,
+          includeArchived: query.includeArchived,
+          pageSize: query.pageSize,
+          pageToken: query.pageToken,
+        });
+      }
+
+      if (query.engine === "live_agy2") {
+        const liveOnly = await liveEngine.listConversations({
+          projectId: query.projectId,
+          includeArchived: query.includeArchived,
+          pageSize: query.pageSize,
+          pageToken: query.pageToken,
+        });
+        return {
+          conversations: liveOnly.conversations,
+          nextPageToken: liveOnly.nextPageToken,
+        };
+      }
+
+      const acpList = await acpEngine.listConversations({
+        projectId: query.projectId,
+        includeArchived: query.includeArchived,
+        pageSize: query.pageSize,
+      });
+
+      if (!liveEngine.isReady() && acpList.conversations.length > 0) {
+        return {
+          conversations: acpList.conversations,
+          nextPageToken: null,
+        };
       }
 
       const live = await liveEngine.listConversations({
@@ -431,8 +484,12 @@ export async function createServer(
         pageSize: query.pageSize,
         pageToken: query.pageToken,
       });
+
+      const merged = [...acpList.conversations, ...live.conversations].sort(
+        (a, b) => b.updatedAt.localeCompare(a.updatedAt),
+      );
       return {
-        conversations: live.conversations,
+        conversations: merged,
         nextPageToken: live.nextPageToken,
       };
     });
@@ -448,26 +505,38 @@ export async function createServer(
       }
 
       const body = parsed.data;
-      if (body.engine === "acp") {
-        return reply.code(409).send({
-          error: "UNSUPPORTED_BY_ENGINE",
-          message: "Interactive ACP sessions are not enabled in Phase 1.",
+      const stagedAttachments: AcpAttachmentInput[] = [];
+      for (const uploadId of body.attachmentIds ?? []) {
+        const record = uploadStore.get(uploadId);
+        if (!record) {
+          return reply.code(400).send({
+            error: "UNKNOWN_ATTACHMENT",
+            message: `Staged attachment '${uploadId}' was not found.`,
+          });
+        }
+        stagedAttachments.push({
+          localPath: record.localPath,
+          mimeType: record.mimeType,
+          fileName: record.fileName,
         });
       }
 
+      if (body.engine === "acp") {
+        const created = await acpEngine.createConversation({
+          projectId: body.projectId,
+          title: body.title,
+          model: body.model,
+          effort: body.effort,
+          prompt: body.prompt,
+          attachments:
+            stagedAttachments.length > 0 ? stagedAttachments : undefined,
+        });
+        return reply.code(201).send(created);
+      }
+
       let prompt = body.prompt;
-      if (body.attachmentIds && body.attachmentIds.length > 0) {
-        const attachmentPaths: string[] = [];
-        for (const uploadId of body.attachmentIds) {
-          const record = uploadStore.get(uploadId);
-          if (!record) {
-            return reply.code(400).send({
-              error: "UNKNOWN_ATTACHMENT",
-              message: `Staged attachment '${uploadId}' was not found.`,
-            });
-          }
-          attachmentPaths.push(record.localPath);
-        }
+      if (stagedAttachments.length > 0) {
+        const attachmentPaths = stagedAttachments.map((a) => a.localPath);
         prompt =
           prompt && prompt.trim().length > 0
             ? formatMessageWithAttachments(prompt, attachmentPaths)
@@ -489,6 +558,10 @@ export async function createServer(
     authed.get("/api/v1/conversations/:conversationId", async (request) => {
       const { conversationId } = request.params as { conversationId: string };
       const safeId = parseSafeConversationId(conversationId);
+      const acpSession = acpEngine.getConversation(safeId);
+      if (acpSession) {
+        return acpSession;
+      }
       return liveEngine.getConversation(safeId);
     });
 
@@ -507,6 +580,9 @@ export async function createServer(
           );
         }
 
+        if (acpEngine.hasSession(safeId)) {
+          return acpEngine.updateConversation(safeId, parsed.data);
+        }
         return liveEngine.updateConversation(safeId, parsed.data);
       },
     );
@@ -516,6 +592,10 @@ export async function createServer(
       async (request, reply) => {
         const { conversationId } = request.params as { conversationId: string };
         const safeId = parseSafeConversationId(conversationId);
+        if (acpEngine.hasSession(safeId)) {
+          await acpEngine.deleteConversation(safeId);
+          return reply.code(204).send();
+        }
         await liveEngine.deleteConversation(safeId);
         return reply.code(204).send();
       },
@@ -536,11 +616,13 @@ export async function createServer(
           );
         }
 
-        const steps = await readTranscript(
-          config.antigravityBrainDir,
-          safeId,
-          parsedQuery.data.afterStepIndex,
-        );
+        const steps = acpEngine.hasSession(safeId)
+          ? acpEngine.getTranscript(safeId, parsedQuery.data.afterStepIndex)
+          : await readTranscript(
+              config.antigravityBrainDir,
+              safeId,
+              parsedQuery.data.afterStepIndex,
+            );
         return {
           conversationId: safeId,
           steps,
@@ -563,7 +645,7 @@ export async function createServer(
           );
         }
 
-        const attachmentPaths: string[] = [];
+        const stagedAttachments: AcpAttachmentInput[] = [];
         for (const uploadId of parsed.data.attachmentIds ?? []) {
           const record = uploadStore.get(uploadId);
           if (!record) {
@@ -572,9 +654,29 @@ export async function createServer(
               message: `Staged attachment '${uploadId}' was not found.`,
             });
           }
-          attachmentPaths.push(record.localPath);
+          stagedAttachments.push({
+            localPath: record.localPath,
+            mimeType: record.mimeType,
+            fileName: record.fileName,
+          });
         }
 
+        if (acpEngine.hasSession(safeId)) {
+          await acpEngine.sendMessage({
+            conversationId: safeId,
+            content: parsed.data.content,
+            model: parsed.data.model,
+            effort: parsed.data.effort,
+            attachments:
+              stagedAttachments.length > 0 ? stagedAttachments : undefined,
+          });
+          return reply.code(202).send({
+            accepted: true,
+            conversationId: safeId,
+          });
+        }
+
+        const attachmentPaths = stagedAttachments.map((a) => a.localPath);
         await liveEngine.sendMessage({
           conversationId: safeId,
           content: parsed.data.content,
@@ -595,7 +697,9 @@ export async function createServer(
       async (request) => {
         const { conversationId } = request.params as { conversationId: string };
         const safeId = parseSafeConversationId(conversationId);
-        const steps = await readTranscript(config.antigravityBrainDir, safeId);
+        const steps = acpEngine.hasSession(safeId)
+          ? acpEngine.getTranscript(safeId)
+          : await readTranscript(config.antigravityBrainDir, safeId);
         return listConversationOverview(
           config.antigravityBrainDir,
           safeId,
@@ -632,11 +736,60 @@ export async function createServer(
       "/api/v1/conversations/:conversationId/cancel",
       async (request, reply) => {
         const { conversationId } = request.params as { conversationId: string };
-        parseSafeConversationId(conversationId);
+        const safeId = parseSafeConversationId(conversationId);
+        if (acpEngine.hasSession(safeId)) {
+          await acpEngine.cancelTurn(safeId);
+          return reply.code(202).send({
+            accepted: true,
+            conversationId: safeId,
+          });
+        }
         return reply.code(409).send({
           error: "UNSUPPORTED_BY_ENGINE",
           message: "Mid-turn cancel is not supported by the live_agy2 engine.",
         });
+      },
+    );
+
+    authed.post(
+      "/api/v1/conversations/:conversationId/permissions/:requestId",
+      async (request, reply) => {
+        const { conversationId, requestId } = request.params as {
+          conversationId: string;
+          requestId: string;
+        };
+        const safeId = parseSafeConversationId(conversationId);
+        const parsed = permissionDecisionBodySchema.safeParse(request.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_PERMISSION_DECISION",
+            parsed.error,
+          );
+        }
+        acpEngine.respondToPermission(safeId, requestId, parsed.data.decision);
+        return reply.code(200).send({ accepted: true });
+      },
+    );
+
+    authed.post(
+      "/api/v1/conversations/:conversationId/elicitations/:requestId",
+      async (request, reply) => {
+        const { conversationId, requestId } = request.params as {
+          conversationId: string;
+          requestId: string;
+        };
+        const safeId = parseSafeConversationId(conversationId);
+        const parsed = elicitationAnswerBodySchema.safeParse(request.body);
+        if (!parsed.success) {
+          return sendValidationError(
+            reply,
+            "INVALID_ELICITATION_ANSWER",
+            parsed.error,
+          );
+        }
+        acpEngine.respondToElicitation(safeId, requestId, parsed.data.answers);
+        return reply.code(200).send({ accepted: true });
       },
     );
 

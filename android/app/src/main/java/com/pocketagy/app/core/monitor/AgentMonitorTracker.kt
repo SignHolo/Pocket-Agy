@@ -17,6 +17,17 @@ sealed interface MonitorAlert {
         override val conversationId: String,
         override val title: String,
     ) : MonitorAlert
+
+    data class PermissionRequested(
+        override val conversationId: String,
+        override val title: String,
+        val toolName: String,
+    ) : MonitorAlert
+
+    data class QuestionRequested(
+        override val conversationId: String,
+        override val title: String,
+    ) : MonitorAlert
 }
 
 /**
@@ -120,6 +131,27 @@ class AgentMonitorTracker {
         )
         seeded = true
         return alerts
+    }
+
+    fun onAcpInteractiveFrame(frame: ServerFrame): MonitorAlert? = when (frame) {
+        is ServerFrame.AcpPermissionRequestFrame -> {
+            val title = tracked[frame.conversationId]?.title ?: "Interactive ACP"
+            MonitorAlert.PermissionRequested(
+                conversationId = frame.conversationId,
+                title = title,
+                toolName = frame.toolName,
+            )
+        }
+
+        is ServerFrame.AcpElicitationRequestFrame -> {
+            val title = tracked[frame.conversationId]?.title ?: "Interactive ACP"
+            MonitorAlert.QuestionRequested(
+                conversationId = frame.conversationId,
+                title = title,
+            )
+        }
+
+        else -> null
     }
 
     fun activeRunningCount(): Int =

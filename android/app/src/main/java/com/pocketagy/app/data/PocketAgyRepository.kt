@@ -4,6 +4,7 @@ import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.CreateConversationRequest
+import com.pocketagy.app.core.model.ElicitationAnswerRequest
 import com.pocketagy.app.core.model.EngineCapabilities
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.HealthResponse
@@ -41,6 +42,7 @@ import kotlinx.coroutines.launch
 import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -302,6 +304,35 @@ class PocketAgyRepository @Inject constructor(
     ): Result<StagedUpload> = runCatching {
         val (baseUrl, token) = requireCredentials()
         api.uploadFile(baseUrl, token, fileName, mimeType, bytes).getOrThrow()
+    }
+
+    suspend fun cancelTurn(conversationId: String): Result<Unit> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.cancelTurn(baseUrl, token, conversationId).getOrThrow()
+    }
+
+    suspend fun respondToPermission(
+        conversationId: String,
+        requestId: String,
+        decision: String,
+    ): Result<Unit> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.respondToPermission(baseUrl, token, conversationId, requestId, decision).getOrThrow()
+    }
+
+    suspend fun respondToElicitation(
+        conversationId: String,
+        requestId: String,
+        answers: Map<String, JsonElement>,
+    ): Result<Unit> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.respondToElicitation(
+            baseUrl = baseUrl,
+            accessToken = token,
+            conversationId = conversationId,
+            requestId = requestId,
+            body = ElicitationAnswerRequest(answers = answers),
+        ).getOrThrow()
     }
 
     suspend fun watchConversation(conversationId: String): Result<Unit> = runCatching {

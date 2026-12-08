@@ -7,7 +7,9 @@ import androidx.lifecycle.viewModelScope
 import com.pocketagy.app.core.media.AttachmentReader
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.EngineKind
+import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.ServerFrame
+import com.pocketagy.app.core.model.ToolCallItem
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.data.PocketAgyRepository
 import com.pocketagy.app.ui.chat.composer.AttachmentUploadStatus
@@ -28,6 +30,7 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
 import java.util.UUID
 import javax.inject.Inject
 
@@ -51,6 +54,9 @@ data class ChatUiState(
     val overview: ConversationOverview? = null,
     val isLoadingOverview: Boolean = false,
     val openedArtifact: OpenedArtifactUi? = null,
+    val pendingPermission: ServerFrame.AcpPermissionRequestFrame? = null,
+    val pendingElicitation: ServerFrame.AcpElicitationRequestFrame? = null,
+    val isSubmittingInteractive: Boolean = false,
     val snackbarMessage: String? = null,
 )
 
@@ -69,15 +75,24 @@ class ChatViewModel @Inject constructor(
     private val _overview = MutableStateFlow<ConversationOverview?>(null)
     private val _isLoadingOverview = MutableStateFlow(false)
     private val _openedArtifact = MutableStateFlow<OpenedArtifactUi?>(null)
+    private val _streamingStep = MutableStateFlow<TranscriptStep?>(null)
+    private val _pendingPermission = MutableStateFlow<ServerFrame.AcpPermissionRequestFrame?>(null)
+    private val _pendingElicitation = MutableStateFlow<ServerFrame.AcpElicitationRequestFrame?>(null)
+    private val _isSubmittingInteractive = MutableStateFlow(false)
     private val _snackbarMessage = MutableStateFlow<String?>(null)
 
     private val stepsFlow: Flow<List<TranscriptStep>> =
-        activeConversationIdFlow.flatMapLatest { conversationId ->
-            if (conversationId == null) {
-                flowOf(emptyList())
-            } else {
-                repository.observeTranscript(conversationId)
-            }
+        combine(
+            activeConversationIdFlow.flatMapLatest { conversationId ->
+                if (conversationId == null) {
+                    flowOf(emptyList())
+                } else {
+                    repository.observeTranscript(conversationId)
+                }
+            },
+            _streamingStep,
+        ) { persisted, streaming ->
+            if (streaming != null) persisted + streaming else persisted
         }
 
     private data class ConversationBundle(
@@ -125,12 +140,33 @@ class ChatViewModel @Inject constructor(
         )
     }
 
+    private data class InteractiveBundle(
+        val openedArtifact: OpenedArtifactUi?,
+        val pendingPermission: ServerFrame.AcpPermissionRequestFrame?,
+        val pendingElicitation: ServerFrame.AcpElicitationRequestFrame?,
+        val isSubmittingInteractive: Boolean,
+    )
+
+    private val interactiveBundleFlow = combine(
+        _openedArtifact,
+        _pendingPermission,
+        _pendingElicitation,
+        _isSubmittingInteractive,
+    ) { openedArtifact, pendingPermission, pendingElicitation, isSubmittingInteractive ->
+        InteractiveBundle(
+            openedArtifact = openedArtifact,
+            pendingPermission = pendingPermission,
+            pendingElicitation = pendingElicitation,
+            isSubmittingInteractive = isSubmittingInteractive,
+        )
+    }
+
     val uiState: StateFlow<ChatUiState> = combine(
         conversationBundleFlow,
         turnBundleFlow,
-        _openedArtifact,
+        interactiveBundleFlow,
         _snackbarMessage,
-    ) { conversation, turn, openedArtifact, snackbarMessage ->
+    ) { conversation, turn, interactive, snackbarMessage ->
         ChatUiState(
             activeConversationId = conversation.activeConversationId,
             selectedEngine = conversation.selectedEngine,
@@ -141,7 +177,10 @@ class ChatViewModel @Inject constructor(
             awaitingDesktopInput = turn.awaitingDesktopInput,
             overview = turn.overview,
             isLoadingOverview = turn.isLoadingOverview,
-            openedArtifact = openedArtifact,
+            openedArtifact = interactive.openedArtifact,
+            pendingPermission = interactive.pendingPermission,
+            pendingElicitation = interactive.pendingElicitation,
+            isSubmittingInteractive = interactive.isSubmittingInteractive,
             snackbarMessage = snackbarMessage,
         )
     }.stateIn(
@@ -157,6 +196,84 @@ class ChatViewModel @Inject constructor(
                     is ServerFrame.ConversationStateFrame -> {
                         if (frame.conversationId == activeConversationIdFlow.value) {
                             _awaitingDesktopInput.value = frame.awaitingDesktopInput
+                            if (frame.runState == RunState.IDLE) {
+                                _streamingStep.value = null
+                                _pendingPermission.value = null
+                                _pendingElicitation.value = null
+                            }
+                        }
+                    }
+
+                    is ServerFrame.TranscriptStepFrame -> {
+                        if (frame.conversationId == activeConversationIdFlow.value &&
+                            frame.step.role == "assistant"
+                        ) {
+                            _streamingStep.value = null
+                        }
+                    }
+
+                    is ServerFrame.AcpDeltaFrame -> {
+                        if (frame.conversationId == activeConversationIdFlow.value) {
+                            _streamingStep.update { current ->
+                                val base = current ?: TranscriptStep(
+                                    stepIndex = STREAMING_STEP_INDEX,
+                                    role = "assistant",
+                                    type = "PLANNER_RESPONSE",
+                                    status = "ACTIVE",
+                                    createdAt = "",
+                                    content = "",
+                                    thinking = null,
+                                    toolCalls = emptyList(),
+                                )
+                                if (frame.channel == "thinking") {
+                                    base.copy(thinking = (base.thinking.orEmpty()) + frame.delta)
+                                } else {
+                                    base.copy(content = (base.content.orEmpty()) + frame.delta)
+                                }
+                            }
+                        }
+                    }
+
+                    is ServerFrame.AcpToolCallFrame -> {
+                        if (frame.conversationId == activeConversationIdFlow.value) {
+                            _streamingStep.update { current ->
+                                val base = current ?: TranscriptStep(
+                                    stepIndex = STREAMING_STEP_INDEX,
+                                    role = "assistant",
+                                    type = "PLANNER_RESPONSE",
+                                    status = "ACTIVE",
+                                    createdAt = "",
+                                    content = null,
+                                    thinking = null,
+                                    toolCalls = emptyList(),
+                                )
+                                val updatedCall = ToolCallItem(
+                                    id = frame.toolCallId,
+                                    name = frame.name,
+                                    summary = frame.summary,
+                                    outputPreview = frame.diffPreview,
+                                    status = frame.status,
+                                )
+                                val existingIdx = base.toolCalls.indexOfFirst { it.id == frame.toolCallId }
+                                val nextCalls = if (existingIdx >= 0) {
+                                    base.toolCalls.toMutableList().apply { this[existingIdx] = updatedCall }
+                                } else {
+                                    base.toolCalls + updatedCall
+                                }
+                                base.copy(toolCalls = nextCalls)
+                            }
+                        }
+                    }
+
+                    is ServerFrame.AcpPermissionRequestFrame -> {
+                        if (frame.conversationId == activeConversationIdFlow.value) {
+                            _pendingPermission.value = frame
+                        }
+                    }
+
+                    is ServerFrame.AcpElicitationRequestFrame -> {
+                        if (frame.conversationId == activeConversationIdFlow.value) {
+                            _pendingElicitation.value = frame
                         }
                     }
 
@@ -182,6 +299,9 @@ class ChatViewModel @Inject constructor(
         }
         activeConversationIdFlow.value = id
         _awaitingDesktopInput.value = false
+        _streamingStep.value = null
+        _pendingPermission.value = null
+        _pendingElicitation.value = null
         _overview.value = null
         _openedArtifact.value = null
         _isLoadingOverview.value = false
@@ -207,6 +327,9 @@ class ChatViewModel @Inject constructor(
         }
         activeConversationIdFlow.value = null
         _awaitingDesktopInput.value = false
+        _streamingStep.value = null
+        _pendingPermission.value = null
+        _pendingElicitation.value = null
         _overview.value = null
         _openedArtifact.value = null
         _isLoadingOverview.value = false
@@ -374,13 +497,58 @@ class ChatViewModel @Inject constructor(
     }
 
     fun cancelTurn() {
-        val message = when (_selectedEngine.value) {
-            EngineKind.LIVE_AGY2 ->
-                "Live Antigravity 2.0 turns cannot be cancelled from mobile."
-            EngineKind.ACP ->
-                "Interactive ACP turn cancellation is not wired in this build yet."
+        val activeId = activeConversationIdFlow.value
+        if (_selectedEngine.value != EngineKind.ACP || activeId == null) {
+            _snackbarMessage.value = "Live Antigravity 2.0 turns cannot be cancelled from mobile."
+            return
         }
-        _snackbarMessage.value = message
+        viewModelScope.launch {
+            repository.cancelTurn(activeId).onFailure { err ->
+                _snackbarMessage.value = err.message ?: "Failed to cancel turn."
+            }
+        }
+    }
+
+    fun respondToPermission(decision: String) {
+        val pending = _pendingPermission.value ?: return
+        if (_isSubmittingInteractive.value) return
+        _isSubmittingInteractive.value = true
+        viewModelScope.launch {
+            try {
+                repository.respondToPermission(
+                    conversationId = pending.conversationId,
+                    requestId = pending.requestId,
+                    decision = decision,
+                ).onSuccess {
+                    _pendingPermission.value = null
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to submit permission decision."
+                }
+            } finally {
+                _isSubmittingInteractive.value = false
+            }
+        }
+    }
+
+    fun respondToElicitation(answers: Map<String, JsonElement>) {
+        val pending = _pendingElicitation.value ?: return
+        if (_isSubmittingInteractive.value) return
+        _isSubmittingInteractive.value = true
+        viewModelScope.launch {
+            try {
+                repository.respondToElicitation(
+                    conversationId = pending.conversationId,
+                    requestId = pending.requestId,
+                    answers = answers,
+                ).onSuccess {
+                    _pendingElicitation.value = null
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to submit answer."
+                }
+            } finally {
+                _isSubmittingInteractive.value = false
+            }
+        }
     }
 
     fun refreshOverview() {
@@ -490,6 +658,7 @@ class ChatViewModel @Inject constructor(
     }
 
     private companion object {
+        const val STREAMING_STEP_INDEX = Int.MAX_VALUE
         val TEXT_EXTENSIONS = setOf(
             "md", "markdown", "txt", "json", "yaml", "yml", "toml",
             "kt", "kts", "java", "ts", "tsx", "js", "jsx", "py",

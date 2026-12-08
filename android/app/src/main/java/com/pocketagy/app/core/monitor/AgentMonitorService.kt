@@ -108,10 +108,20 @@ class AgentMonitorService : Service() {
 
         serviceScope.launch {
             repository.liveFrames.collect { frame ->
-                if (frame is ServerFrame.ConversationStateFrame) {
-                    val alerts = tracker.onConversationStateFrame(frame)
-                    alerts.forEach { postAlert(it) }
-                    updateOngoingOrScheduleStop()
+                when (frame) {
+                    is ServerFrame.ConversationStateFrame -> {
+                        val alerts = tracker.onConversationStateFrame(frame)
+                        alerts.forEach { postAlert(it) }
+                        updateOngoingOrScheduleStop()
+                    }
+
+                    is ServerFrame.AcpPermissionRequestFrame,
+                    is ServerFrame.AcpElicitationRequestFrame,
+                    -> {
+                        tracker.onAcpInteractiveFrame(frame)?.let { postAlert(it) }
+                    }
+
+                    else -> Unit
                 }
             }
         }
@@ -152,6 +162,10 @@ class AgentMonitorService : Service() {
                 "Agent finished" to alert.title
             is MonitorAlert.AwaitingDesktopConfirmation ->
                 "Awaiting desktop confirmation" to alert.title
+            is MonitorAlert.PermissionRequested ->
+                "Permission requested: ${alert.toolName}" to alert.title
+            is MonitorAlert.QuestionRequested ->
+                "Agent needs your answer" to alert.title
         }
 
         val notification = NotificationCompat.Builder(this, CHANNEL_ALERTS)

@@ -52,6 +52,8 @@ import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.voice.VoiceDictationController
 import com.pocketagy.app.core.voice.mergeDictatedText
 import com.pocketagy.app.ui.chat.ChatScreen
+import com.pocketagy.app.ui.chat.acp.AcpElicitationSheet
+import com.pocketagy.app.ui.chat.acp.AcpPermissionSheet
 import com.pocketagy.app.ui.drawer.ConversationAction
 import com.pocketagy.app.ui.drawer.ConversationActionsSheet
 import com.pocketagy.app.ui.drawer.DrawerConversationItem
@@ -465,6 +467,22 @@ fun PocketAgyRoot(
                         isLoading = artifact.isLoading,
                         error = artifact.error,
                         onDismiss = chatViewModel::closeArtifact,
+                    )
+                }
+
+                chatState.pendingPermission?.let { permissionReq ->
+                    AcpPermissionSheet(
+                        request = permissionReq,
+                        isSubmitting = chatState.isSubmittingInteractive,
+                        onDecision = chatViewModel::respondToPermission,
+                    )
+                }
+
+                chatState.pendingElicitation?.let { elicitReq ->
+                    AcpElicitationSheet(
+                        request = elicitReq,
+                        isSubmitting = chatState.isSubmittingInteractive,
+                        onSubmit = chatViewModel::respondToElicitation,
                     )
                 }
             }

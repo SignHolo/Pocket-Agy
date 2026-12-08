@@ -65,13 +65,8 @@ This roadmap sequences development from our verified **Phase 0 scaffold** throug
 
 **Goal**: Unlock full token-by-token streaming and interactive mobile control via official `agy acp`.
 
-1. **Bridge `AcpEngine`**
-   - Manage `agy acp` JSON-RPC 2.0 stdio workers mapped to Antigravity Project folders (`cwd` + `additionalDirectories`).
-   - Stream `acp.delta` text/thinking chunks, `acp.tool_call` progress, `acp.permission_request`, and `acp.elicitation_request` over WebSocket.
-   - Expose `POST /api/v1/conversations/:id/permissions/:reqId`, `.../elicitations/:reqId`, and `.../cancel` + mid-turn steer.
-2. **Android Interactive ACP UI**
-   - Subtle `Live Agy 2.0 | Interactive ACP` pill on New Conversation composer + ACP thread badges in drawer.
-   - Native modal `Allow`/`Deny` Tool Permission bottom sheet and `ask_question` picker sheet, plus Stop button during active turns and local notification triggers when an ACP turn waits for user input.
+- [x] **Bridge `AcpEngine`**: Managed `agy acp` JSON-RPC 2.0 stdio worker mapped to Antigravity Project folders (`cwd` + `additionalDirectories`), streaming `acp.delta` text/thinking chunks, `acp.tool_call` updates, `acp.permission_request`, and `acp.elicitation_request` over `StreamHub`, with `POST /permissions/:requestId`, `POST /elicitations/:requestId`, and `POST /cancel` endpoints.
+- [x] **Android Interactive ACP UI**: Live token/thinking/tool streaming accumulation in `ChatViewModel`, native non-dismissible `AcpPermissionSheet` (`Allow Once` / `Allow Always` / `Deny`) and `AcpElicitationSheet` (`ask_question` single/multi/free-text forms), real Stop button cancellation, and `AgentMonitorService` local alerts when an ACP turn requests permission or input.
 
 ---
 
