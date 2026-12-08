@@ -2,17 +2,24 @@ package com.pocketagy.app.ui.chat.composer
 
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.togetherWith
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -21,6 +28,9 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -28,23 +38,32 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AttachFile
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.ui.theme.StatusError
 
 @Composable
 fun PillComposer(
@@ -62,6 +81,9 @@ fun PillComposer(
     onMic: () -> Unit,
     onOpenModelPicker: () -> Unit,
     modifier: Modifier = Modifier,
+    attachments: List<DraftAttachment> = emptyList(),
+    onRemoveAttachment: (String) -> Unit = {},
+    isListeningVoice: Boolean = false,
 ) {
     val haptics = LocalHapticFeedback.current
 
@@ -79,8 +101,12 @@ fun PillComposer(
         }
     }
 
+    val uploadsPending = remember(attachments) { hasPendingUploads(attachments) }
+    val hasReadyAttachment = remember(attachments) {
+        attachments.any { it.status == AttachmentUploadStatus.READY }
+    }
     val showStop = isTurnActive && canStop
-    val canSend = enabled && value.isNotBlank()
+    val canSend = enabled && !uploadsPending && (value.isNotBlank() || hasReadyAttachment)
 
     Column(
         modifier = modifier
@@ -105,6 +131,23 @@ fun PillComposer(
                 .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(24.dp))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
+            AnimatedVisibility(visible = attachments.isNotEmpty()) {
+                LazyRow(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 8.dp),
+                    contentPadding = PaddingValues(horizontal = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(attachments, key = { it.localId }) { attachment ->
+                        AttachmentChip(
+                            attachment = attachment,
+                            onRemove = { onRemoveAttachment(attachment.localId) },
+                        )
+                    }
+                }
+            }
+
             BasicTextField(
                 value = value,
                 onValueChange = onValueChange,
@@ -124,9 +167,13 @@ fun PillComposer(
                 decorationBox = { innerTextField ->
                     if (value.isEmpty()) {
                         Text(
-                            text = placeholder,
+                            text = if (isListeningVoice) "Listening..." else placeholder,
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (isListeningVoice) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
@@ -194,18 +241,14 @@ fun PillComposer(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    IconButton(
-                        onClick = onMic,
+                    VoiceMicButton(
+                        isListening = isListeningVoice,
                         enabled = enabled,
-                        modifier = Modifier.size(34.dp),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Mic,
-                            contentDescription = "Voice Dictation",
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(19.dp),
-                        )
-                    }
+                        onClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            onMic()
+                        },
+                    )
 
                     val actionActive = showStop || canSend
                     Box(
@@ -259,6 +302,132 @@ fun PillComposer(
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VoiceMicButton(
+    isListening: Boolean,
+    enabled: Boolean,
+    onClick: () -> Unit,
+) {
+    if (isListening) {
+        val transition = rememberInfiniteTransition(label = "voice_pulse")
+        val pulseAlpha by transition.animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 600),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "voice_alpha",
+        )
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .clip(CircleShape)
+                .background(MaterialTheme.colorScheme.primary.copy(alpha = pulseAlpha))
+                .clickable(enabled = enabled, onClick = onClick),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.GraphicEq,
+                contentDescription = "Stop Voice Dictation",
+                tint = MaterialTheme.colorScheme.onPrimary,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    } else {
+        IconButton(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier.size(34.dp),
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = "Voice Dictation",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(19.dp),
+            )
+        }
+    }
+}
+
+@Composable
+private fun AttachmentChip(
+    attachment: DraftAttachment,
+    onRemove: () -> Unit,
+) {
+    val isFailed = attachment.status == AttachmentUploadStatus.FAILED
+    val isImage = attachment.mimeType.startsWith("image/", ignoreCase = true)
+
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surface,
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isFailed) StatusError.copy(alpha = 0.6f) else MaterialTheme.colorScheme.outline,
+        ),
+    ) {
+        Row(
+            modifier = Modifier
+                .widthIn(max = 190.dp)
+                .padding(start = 10.dp, end = 6.dp, top = 6.dp, bottom = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            when (attachment.status) {
+                AttachmentUploadStatus.UPLOADING -> {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(14.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+
+                AttachmentUploadStatus.FAILED -> {
+                    Icon(
+                        imageVector = Icons.Rounded.ErrorOutline,
+                        contentDescription = "Upload Failed",
+                        tint = StatusError,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+
+                AttachmentUploadStatus.READY -> {
+                    Icon(
+                        imageVector = if (isImage) Icons.Rounded.Image else Icons.Rounded.Description,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
+            }
+
+            Text(
+                text = attachment.fileName,
+                style = MaterialTheme.typography.labelSmall,
+                color = if (isFailed) StatusError else MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onRemove),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Close,
+                    contentDescription = "Remove Attachment",
+                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(13.dp),
+                )
             }
         }
     }

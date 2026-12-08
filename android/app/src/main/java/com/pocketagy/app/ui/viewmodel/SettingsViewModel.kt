@@ -51,6 +51,12 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setBackgroundMonitorEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setBackgroundMonitorEnabled(enabled)
+        }
+    }
+
     fun unpair() {
         viewModelScope.launch {
             repository.logout()

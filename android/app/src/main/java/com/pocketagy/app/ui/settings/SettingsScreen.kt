@@ -54,11 +54,13 @@ import com.pocketagy.app.ui.theme.ThemeMode
 fun SettingsScreen(
     themeMode: ThemeMode,
     dynamicColor: Boolean,
+    backgroundMonitorEnabled: Boolean,
     hostUrl: String,
     hostName: String?,
     isPaired: Boolean,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
+    onBackgroundMonitorChange: (Boolean) -> Unit,
     onOpenPairing: () -> Unit,
     onUnpair: () -> Unit,
     onBack: () -> Unit,
@@ -234,6 +236,43 @@ fun SettingsScreen(
                     Switch(
                         checked = dynamicColor,
                         onCheckedChange = onDynamicColorChange,
+                    )
+                }
+            }
+
+            Text(
+                text = "Background Monitoring",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Active Agent Monitor",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "Watch running agents in the background and alert when finished or waiting on desktop",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = backgroundMonitorEnabled,
+                        onCheckedChange = onBackgroundMonitorChange,
                     )
                 }
             }

@@ -21,6 +21,30 @@ data class SlashCommand(
     val description: String,
 )
 
+enum class AttachmentUploadStatus {
+    UPLOADING,
+    READY,
+    FAILED,
+}
+
+data class DraftAttachment(
+    val localId: String,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long = 0L,
+    val status: AttachmentUploadStatus = AttachmentUploadStatus.UPLOADING,
+    val uploadId: String? = null,
+    val errorMessage: String? = null,
+)
+
+fun readyUploadIds(attachments: List<DraftAttachment>): List<String> =
+    attachments.mapNotNull { item ->
+        if (item.status == AttachmentUploadStatus.READY) item.uploadId else null
+    }
+
+fun hasPendingUploads(attachments: List<DraftAttachment>): Boolean =
+    attachments.any { it.status == AttachmentUploadStatus.UPLOADING }
+
 val DefaultSlashCommands: List<SlashCommand> = listOf(
     SlashCommand("plan", "Draft a step-by-step plan before making edits"),
     SlashCommand("goal", "Run thoroughly until the full goal is achieved"),

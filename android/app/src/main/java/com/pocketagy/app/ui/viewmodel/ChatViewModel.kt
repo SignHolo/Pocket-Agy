@@ -1,13 +1,20 @@
 package com.pocketagy.app.ui.viewmodel
 
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocketagy.app.core.media.AttachmentReader
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.data.PocketAgyRepository
+import com.pocketagy.app.ui.chat.composer.AttachmentUploadStatus
+import com.pocketagy.app.ui.chat.composer.DraftAttachment
 import com.pocketagy.app.ui.chat.composer.EffortLevel
+import com.pocketagy.app.ui.chat.composer.hasPendingUploads
+import com.pocketagy.app.ui.chat.composer.readyUploadIds
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
@@ -19,7 +26,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.util.UUID
 import javax.inject.Inject
 
 data class OpenedArtifactUi(
@@ -35,6 +44,7 @@ data class ChatUiState(
     val activeConversationId: String? = null,
     val selectedEngine: EngineKind = EngineKind.LIVE_AGY2,
     val draft: String = "",
+    val attachments: List<DraftAttachment> = emptyList(),
     val steps: List<TranscriptStep> = emptyList(),
     val isSending: Boolean = false,
     val awaitingDesktopInput: Boolean = false,
@@ -53,6 +63,7 @@ class ChatViewModel @Inject constructor(
     private val activeConversationIdFlow = MutableStateFlow<String?>(null)
     private val _selectedEngine = MutableStateFlow(EngineKind.LIVE_AGY2)
     private val _draft = MutableStateFlow("")
+    private val _attachments = MutableStateFlow<List<DraftAttachment>>(emptyList())
     private val _isSending = MutableStateFlow(false)
     private val _awaitingDesktopInput = MutableStateFlow(false)
     private val _overview = MutableStateFlow<ConversationOverview?>(null)
@@ -73,6 +84,7 @@ class ChatViewModel @Inject constructor(
         val activeConversationId: String?,
         val selectedEngine: EngineKind,
         val draft: String,
+        val attachments: List<DraftAttachment>,
         val steps: List<TranscriptStep>,
     )
 
@@ -87,12 +99,14 @@ class ChatViewModel @Inject constructor(
         activeConversationIdFlow,
         _selectedEngine,
         _draft,
+        _attachments,
         stepsFlow,
-    ) { conversationId, engine, draft, steps ->
+    ) { conversationId, engine, draft, attachments, steps ->
         ConversationBundle(
             activeConversationId = conversationId,
             selectedEngine = engine,
             draft = draft,
+            attachments = attachments,
             steps = steps,
         )
     }
@@ -121,6 +135,7 @@ class ChatViewModel @Inject constructor(
             activeConversationId = conversation.activeConversationId,
             selectedEngine = conversation.selectedEngine,
             draft = conversation.draft,
+            attachments = conversation.attachments,
             steps = conversation.steps,
             isSending = turn.isSending,
             awaitingDesktopInput = turn.awaitingDesktopInput,
@@ -206,18 +221,105 @@ class ChatViewModel @Inject constructor(
         _draft.value = text
     }
 
+    fun attachFromUri(context: Context, uri: Uri) {
+        val localId = UUID.randomUUID().toString()
+        val placeholder = DraftAttachment(
+            localId = localId,
+            fileName = "Reading file…",
+            mimeType = "application/octet-stream",
+            status = AttachmentUploadStatus.UPLOADING,
+        )
+        _attachments.update { it + placeholder }
+
+        viewModelScope.launch {
+            val readResult = AttachmentReader.readFromUri(context, uri)
+            val read = readResult.getOrElse { err ->
+                _attachments.update { list -> list.filterNot { it.localId == localId } }
+                _snackbarMessage.value = err.message ?: "Failed to read attachment."
+                return@launch
+            }
+
+            _attachments.update { list ->
+                list.map { item ->
+                    if (item.localId == localId) {
+                        item.copy(
+                            fileName = read.fileName,
+                            mimeType = read.mimeType,
+                            sizeBytes = read.bytes.size.toLong(),
+                        )
+                    } else {
+                        item
+                    }
+                }
+            }
+
+            repository.uploadFile(
+                fileName = read.fileName,
+                mimeType = read.mimeType,
+                bytes = read.bytes,
+            ).onSuccess { staged ->
+                _attachments.update { list ->
+                    list.map { item ->
+                        if (item.localId == localId) {
+                            item.copy(
+                                fileName = staged.fileName,
+                                mimeType = staged.mimeType,
+                                sizeBytes = staged.sizeBytes,
+                                status = AttachmentUploadStatus.READY,
+                                uploadId = staged.uploadId,
+                                errorMessage = null,
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+            }.onFailure { err ->
+                val message = err.message ?: "Upload failed."
+                _attachments.update { list ->
+                    list.map { item ->
+                        if (item.localId == localId) {
+                            item.copy(
+                                status = AttachmentUploadStatus.FAILED,
+                                errorMessage = message,
+                            )
+                        } else {
+                            item
+                        }
+                    }
+                }
+                _snackbarMessage.value = message
+            }
+        }
+    }
+
+    fun removeAttachment(localId: String) {
+        _attachments.update { list -> list.filterNot { it.localId == localId } }
+    }
+
     fun sendPrompt(
         projectId: String?,
         modelId: String?,
         effort: EffortLevel?,
     ) {
-        val prompt = _draft.value.trim()
-        if (prompt.isEmpty() || _isSending.value) {
+        if (_isSending.value) {
             return
         }
+        val currentAttachments = _attachments.value
+        if (hasPendingUploads(currentAttachments)) {
+            _snackbarMessage.value = "Please wait for attachments to finish uploading."
+            return
+        }
+        val uploadIds = readyUploadIds(currentAttachments)
+        val rawPrompt = _draft.value.trim()
+        if (rawPrompt.isEmpty() && uploadIds.isEmpty()) {
+            return
+        }
+        val prompt = rawPrompt.ifEmpty { "Please inspect the attached file(s)." }
 
         _isSending.value = true
         _draft.value = ""
+        _attachments.value = emptyList()
 
         viewModelScope.launch {
             try {
@@ -232,13 +334,17 @@ class ChatViewModel @Inject constructor(
                         model = modelId,
                         effort = effort?.wireValue,
                         prompt = prompt,
+                        attachmentIds = uploadIds,
                     ).onSuccess { created ->
                         activeConversationIdFlow.value = created.id
                         repository.watchConversation(created.id)
                         repository.refreshTranscript(created.id)
                     }.onFailure { err ->
                         if (_draft.value.isEmpty()) {
-                            _draft.value = prompt
+                            _draft.value = rawPrompt
+                        }
+                        if (_attachments.value.isEmpty()) {
+                            _attachments.value = currentAttachments
                         }
                         _snackbarMessage.value = err.message ?: "Failed to start conversation."
                     }
@@ -248,11 +354,15 @@ class ChatViewModel @Inject constructor(
                         content = prompt,
                         model = modelId,
                         effort = effort?.wireValue,
+                        attachmentIds = uploadIds,
                     ).onSuccess {
                         repository.refreshTranscript(activeId)
                     }.onFailure { err ->
                         if (_draft.value.isEmpty()) {
-                            _draft.value = prompt
+                            _draft.value = rawPrompt
+                        }
+                        if (_attachments.value.isEmpty()) {
+                            _attachments.value = currentAttachments
                         }
                         _snackbarMessage.value = err.message ?: "Failed to send message."
                     }

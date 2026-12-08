@@ -76,6 +76,7 @@ import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.ui.chat.components.TranscriptStepItem
 import com.pocketagy.app.ui.chat.composer.DefaultSlashCommands
+import com.pocketagy.app.ui.chat.composer.DraftAttachment
 import com.pocketagy.app.ui.chat.composer.EffortLevel
 import com.pocketagy.app.ui.chat.composer.ModelChoice
 import com.pocketagy.app.ui.chat.composer.ModelPickerSheet
@@ -97,6 +98,8 @@ fun ChatScreen(
     awaitingDesktopInput: Boolean,
     steps: List<TranscriptStep>,
     draft: String,
+    attachments: List<DraftAttachment> = emptyList(),
+    isListeningVoice: Boolean = false,
     isSending: Boolean,
     artifactCount: Int,
     models: List<ModelChoice>,
@@ -104,6 +107,7 @@ fun ChatScreen(
     selectedEffort: EffortLevel?,
     snackbarMessage: String?,
     onDraftChange: (String) -> Unit,
+    onRemoveAttachment: (String) -> Unit = {},
     onSelectProject: (String?) -> Unit,
     onEngineToggle: (EngineKind) -> Unit,
     onSelectModel: (ModelChoice?) -> Unit,
@@ -312,6 +316,9 @@ fun ChatScreen(
                     onAttach = onAttachStub,
                     onMic = onMicStub,
                     onOpenModelPicker = { showModelPicker = true },
+                    attachments = attachments,
+                    onRemoveAttachment = onRemoveAttachment,
+                    isListeningVoice = isListeningVoice,
                 )
             }
         },

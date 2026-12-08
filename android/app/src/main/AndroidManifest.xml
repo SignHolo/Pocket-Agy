@@ -38,6 +38,11 @@
             </intent-filter>
         </activity>
 
+        <service
+            android:name=".core.monitor.AgentMonitorService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
+
     </application>
 
 </manifest>

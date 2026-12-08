@@ -43,18 +43,10 @@ This roadmap sequences development from our verified **Phase 0 scaffold** throug
 
 **Goal**: Deliver a flagship native Gemini/ChatGPT/Claude-caliber Android client wired live to `LiveAgy2Engine`.
 
-1. **Connection & Pairing Flow**
-   - Onboarding screen with mDNS auto-discovery + pinned `192.168.1.6:7842` default + QR scan / 6-digit PIN exchange.
-   - Keystore-backed encrypted Bearer token storage + connection health indicator.
-2. **Left Navigation Drawer (Image 1 Adaptation)**
-   - Expandable `Projects → Sessions` tree with Room cache for instant startup, live pulsing `RUNNING` dots, relative timestamps (`2h`, `2d`), inline `Show N More` pagination, search bar, and long-press sheet (Pin / Star / Rename / Archive / Delete).
-   - Compact 5h & Weekly Quota footer bars.
-3. **Flagship Chat Canvas & Pill Composer**
-   - Full-width editorial Markdown renderer (headings, lists, tables, syntax-highlighted code cards with 1-tap Copy).
-   - Collapsible **Thought Process** accordion, compact expandable **Tool Execution** pills, and tappable **Artifact Cards**.
-   - Floating edge-to-edge **Pill Composer** with dynamic Model/Effort selector sheet, `/` slash command picker, `@` mention picker, smart auto-scroll + scroll-to-bottom FAB, and refined haptics.
-4. **Cloud APK Build Verification**
-   - Push to `SignHolo/Pocket-Agy`, verify `.github/workflows/android-apk.yml` + AI Studio Build Mode compile cleanly, sideload & test live on phone over `192.168.1.6`.
+- [x] **Connection & Pairing Flow**: Onboarding screen with pinned `192.168.1.6:7842` default + `pocketagy://pair` QR deep link / 6-digit PIN exchange, AndroidKeyStore AES-256-GCM Bearer token encryption, and live host health indicator. *(mDNS auto-discovery deferred to bridge mDNS pass.)*
+- [x] **Left Navigation Drawer (Image 1 Adaptation)**: Expandable `Projects → Sessions` tree with Room cache, live pulsing `RUNNING` dots, relative timestamps (`2h`, `2d`), inline `Show N More` pagination, live search, long-press action sheet (Pin / Star / Rename / Archive / Delete), and 5h/Weekly Quota footer bars.
+- [x] **Flagship Chat Canvas & Pill Composer**: Dependency-free Markdown renderer (headings, lists, tables, code cards with 1-tap Copy), collapsible **Thought Process** accordion, expandable **Tool Execution** pills, tappable **Artifact Cards**, floating edge-to-edge **Pill Composer** with dynamic Model/Effort selector sheet, `/` slash command picker, smart auto-scroll + scroll-to-bottom FAB, and haptics.
+- [x] **Cloud APK Build Verification**: Verified green on GitHub Actions `android-apk.yml` (`testDebugUnitTest assembleDebug` + `PocketAgy-debug-apk` artifact).
 
 ---
 
@@ -62,16 +54,10 @@ This roadmap sequences development from our verified **Phase 0 scaffold** throug
 
 **Goal**: Complete the full V1 daily-driver experience for long-running Antigravity 2.0 sessions.
 
-1. **Overview Bottom Sheet (Mobile Side Pane)**
-   - One-handed modal sheet listing Artifacts (with dedicated full-screen Markdown/Code reader), Modified Files summary, Subagents/Background Tasks, and Session Info.
-2. **Photo/File Attachments & Voice Dictation**
-   - Android Photo Picker, Camera capture, and Document Picker wired to `POST /api/v1/uploads` with upload progress and thumbnail chips.
-   - One-tap on-device Android `SpeechRecognizer` dictation directly into the composer.
-3. **Resilient Sync & Active Agent Foreground Service**
-   - Cursor-resumable WebSocket reconnect (`lastSeq` / `lastStepIndex`) with Room write-through persistence.
-   - Opt-in Android Foreground Service active while watched conversations are `RUN_STATE_RUNNING`, firing instant local notifications on completion or error.
-4. **Appearance Polish**
-   - Obsidian Dark, Pure OLED Black, Clean Light, and Material You dynamic color toggle in Settings.
+- [x] **Overview Bottom Sheet (Mobile Side Pane)**: One-handed modal sheet listing Artifacts (with dedicated full-screen `ArtifactReaderDialog` Markdown/Code viewer), Modified Files summary, Subagents/Background Tasks, and Session Engine Info.
+- [x] **Photo/File Attachments & Voice Dictation**: Android Photo Picker and Document Picker wired to `POST /api/v1/uploads` with live chip progress & 25 MB client guard; one-tap on-device Android `SpeechRecognizer` dictation directly into the Pill Composer.
+- [x] **Resilient Sync & Active Agent Foreground Service**: Cursor-resumable WebSocket reconnect (`lastStepIndex`) with Room write-through persistence, plus opt-in `AgentMonitorService` (`dataSync` Foreground Service) firing local Android notifications when an agent finishes (`RUN_STATE_RUNNING → RUN_STATE_IDLE`) or waits for desktop confirmation.
+- [x] **Appearance Polish**: Persisted Obsidian Dark, Pure OLED Black, Clean Light, System theme, and Material You dynamic accent toggle in Settings.
 
 ---
 

@@ -1,11 +1,36 @@
 package com.pocketagy.app.ui.navigation
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.os.Build
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material3.DrawerValue
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -13,9 +38,19 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.pocketagy.app.core.model.RunState
+import com.pocketagy.app.core.monitor.AgentMonitorService
+import com.pocketagy.app.core.voice.VoiceDictationController
+import com.pocketagy.app.core.voice.mergeDictatedText
 import com.pocketagy.app.ui.chat.ChatScreen
 import com.pocketagy.app.ui.drawer.ConversationAction
 import com.pocketagy.app.ui.drawer.ConversationActionsSheet
@@ -37,6 +72,7 @@ private enum class RootScreen {
     SETTINGS,
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PocketAgyRoot(
     pendingDeepLink: Pair<String, String>?,
@@ -46,6 +82,7 @@ fun PocketAgyRoot(
     pairingViewModel: PairingViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel(),
 ) {
+    val context = LocalContext.current
     val appState by appViewModel.uiState.collectAsStateWithLifecycle()
     val chatState by chatViewModel.uiState.collectAsStateWithLifecycle()
     val pairingState by pairingViewModel.uiState.collectAsStateWithLifecycle()
@@ -58,9 +95,84 @@ fun PocketAgyRoot(
     var currentScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var returnScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var showOverviewSheet by remember { mutableStateOf(false) }
+    var showAttachSheet by remember { mutableStateOf(false) }
     var actionSheetItem by remember { mutableStateOf<DrawerConversationItem?>(null) }
 
+    var isListeningVoice by remember { mutableStateOf(false) }
+    var voicePrefix by remember { mutableStateOf("") }
+
+    val voiceController = remember(context) { VoiceDictationController(context.applicationContext) }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.destroy() }
+    }
+
+    val startVoiceDictation: () -> Unit = {
+        voicePrefix = chatState.draft.trimEnd()
+        voiceController.startListening(
+            onPartial = { partial ->
+                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, partial))
+            },
+            onFinal = { finalText ->
+                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, finalText))
+            },
+            onError = { message ->
+                chatViewModel.showMessage(message)
+            },
+            onListeningChanged = { listening ->
+                isListeningVoice = listening
+            },
+        )
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startVoiceDictation()
+        } else {
+            chatViewModel.showMessage("Microphone permission is required for voice dictation.")
+        }
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            settingsViewModel.setBackgroundMonitorEnabled(true)
+        } else {
+            settingsViewModel.setBackgroundMonitorEnabled(false)
+            chatViewModel.showMessage("Notification permission is required for Active Agent Monitor.")
+        }
+    }
+
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.attachFromUri(context, uri)
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.attachFromUri(context, uri)
+        }
+    }
+
     val deviceName = remember { Build.MODEL ?: "Android" }
+    val hasAnyRunning = remember(appState.conversationsById) {
+        appState.conversationsById.values.any { it.runState == RunState.RUNNING }
+    }
+
+    LaunchedEffect(settings.backgroundMonitorEnabled, hasAnyRunning, appState.isPaired) {
+        if (settings.backgroundMonitorEnabled && appState.isPaired && hasAnyRunning) {
+            AgentMonitorService.startIfNeeded(context)
+        } else if (!settings.backgroundMonitorEnabled || !appState.isPaired) {
+            AgentMonitorService.stop(context)
+        }
+    }
 
     LaunchedEffect(pendingDeepLink) {
         if (pendingDeepLink != null) {
@@ -126,16 +238,36 @@ fun PocketAgyRoot(
             SettingsScreen(
                 themeMode = settings.themeMode,
                 dynamicColor = settings.dynamicColor,
+                backgroundMonitorEnabled = settings.backgroundMonitorEnabled,
                 hostUrl = settingsConnection.baseUrl,
                 hostName = settingsConnection.hostName,
                 isPaired = settingsConnection.isPaired,
                 onThemeModeChange = settingsViewModel::setThemeMode,
                 onDynamicColorChange = settingsViewModel::setDynamicColor,
+                onBackgroundMonitorChange = { enabled ->
+                    if (!enabled) {
+                        settingsViewModel.setBackgroundMonitorEnabled(false)
+                        AgentMonitorService.stop(context)
+                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS,
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            settingsViewModel.setBackgroundMonitorEnabled(true)
+                        } else {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    } else {
+                        settingsViewModel.setBackgroundMonitorEnabled(true)
+                    }
+                },
                 onOpenPairing = {
                     returnScreen = RootScreen.SETTINGS
                     currentScreen = RootScreen.PAIRING
                 },
                 onUnpair = {
+                    AgentMonitorService.stop(context)
                     settingsViewModel.unpair()
                     returnScreen = RootScreen.CHAT
                     currentScreen = RootScreen.PAIRING
@@ -151,9 +283,6 @@ fun PocketAgyRoot(
             val activeProjectId = activeConversation?.projectId ?: appState.selectedProjectId
             val activeProjectName = remember(appState.projects, activeProjectId) {
                 appState.projects.firstOrNull { it.id == activeProjectId }?.name ?: "All Workspaces"
-            }
-            val hasAnyRunning = remember(appState.conversationsById) {
-                appState.conversationsById.values.any { it.runState == RunState.RUNNING }
             }
             val nowMillis = remember(drawerState.isOpen, appState.projectGroups) {
                 System.currentTimeMillis()
@@ -202,6 +331,8 @@ fun PocketAgyRoot(
                     awaitingDesktopInput = chatState.awaitingDesktopInput,
                     steps = chatState.steps,
                     draft = chatState.draft,
+                    attachments = chatState.attachments,
+                    isListeningVoice = isListeningVoice,
                     isSending = chatState.isSending,
                     artifactCount = chatState.overview?.artifacts?.size ?: 0,
                     models = appState.models,
@@ -209,6 +340,7 @@ fun PocketAgyRoot(
                     selectedEffort = appState.selectedEffort,
                     snackbarMessage = chatState.snackbarMessage,
                     onDraftChange = chatViewModel::updateDraft,
+                    onRemoveAttachment = chatViewModel::removeAttachment,
                     onSelectProject = appViewModel::selectProject,
                     onEngineToggle = chatViewModel::setEngine,
                     onSelectModel = appViewModel::selectModel,
@@ -220,6 +352,10 @@ fun PocketAgyRoot(
                     },
                     onNewConversation = chatViewModel::startNewConversation,
                     onSendPrompt = {
+                        if (isListeningVoice) {
+                            voiceController.stopListening()
+                            isListeningVoice = false
+                        }
                         chatViewModel.sendPrompt(
                             projectId = appState.selectedProjectId,
                             modelId = appState.selectedModelId,
@@ -227,15 +363,69 @@ fun PocketAgyRoot(
                         )
                     },
                     onCancelTurn = chatViewModel::cancelTurn,
-                    onAttachStub = {
-                        chatViewModel.showMessage("File & image attachments are coming in Phase 3.")
-                    },
+                    onAttachStub = { showAttachSheet = true },
                     onMicStub = {
-                        chatViewModel.showMessage("Voice dictation is coming in Phase 3.")
+                        if (isListeningVoice) {
+                            voiceController.stopListening()
+                            isListeningVoice = false
+                        } else {
+                            val granted = ContextCompat.checkSelfPermission(
+                                context,
+                                Manifest.permission.RECORD_AUDIO,
+                            ) == PackageManager.PERMISSION_GRANTED
+                            if (granted) {
+                                startVoiceDictation()
+                            } else {
+                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }
                     },
                     onOpenArtifact = chatViewModel::openArtifact,
                     onSnackbarShown = chatViewModel::clearSnackbar,
                 )
+
+                if (showAttachSheet) {
+                    ModalBottomSheet(
+                        onDismissRequest = { showAttachSheet = false },
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        contentColor = MaterialTheme.colorScheme.onSurface,
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .navigationBarsPadding()
+                                .padding(horizontal = 20.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text(
+                                text = "Attach to Prompt",
+                                style = MaterialTheme.typography.titleMedium,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                            AttachmentSourceRow(
+                                icon = Icons.Rounded.Image,
+                                title = "Photo or Image",
+                                subtitle = "Pick from your gallery (up to 25 MB)",
+                                onClick = {
+                                    showAttachSheet = false
+                                    photoPickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                                    )
+                                },
+                            )
+                            AttachmentSourceRow(
+                                icon = Icons.Rounded.Description,
+                                title = "Document or File",
+                                subtitle = "Attach code, logs, PDFs, or text files",
+                                onClick = {
+                                    showAttachSheet = false
+                                    documentPickerLauncher.launch(arrayOf("*/*"))
+                                },
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                        }
+                    }
+                }
 
                 actionSheetItem?.let { item ->
                     ConversationActionsSheet(
@@ -278,6 +468,43 @@ fun PocketAgyRoot(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AttachmentSourceRow(
+    icon: ImageVector,
+    title: String,
+    subtitle: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.primary,
+            modifier = Modifier.size(22.dp),
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
         }
     }
 }

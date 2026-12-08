@@ -20,6 +20,7 @@ data class AppSettings(
     val dynamicColor: Boolean = false,
     val selectedModelId: String? = null,
     val effort: String? = null,
+    val backgroundMonitorEnabled: Boolean = false,
 )
 
 /**
@@ -38,6 +39,7 @@ class SettingsStore(private val context: Context) {
             dynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
             selectedModelId = prefs[KEY_SELECTED_MODEL_ID],
             effort = prefs[KEY_EFFORT],
+            backgroundMonitorEnabled = prefs[KEY_BACKGROUND_MONITOR] ?: false,
         )
     }
 
@@ -73,10 +75,17 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun setBackgroundMonitorEnabled(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_BACKGROUND_MONITOR] = enabled
+        }
+    }
+
     private companion object {
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val KEY_SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
         val KEY_EFFORT = stringPreferencesKey("effort")
+        val KEY_BACKGROUND_MONITOR = booleanPreferencesKey("background_monitor_enabled")
     }
 }
