@@ -1,10 +1,13 @@
 package com.pocketagy.app.core.network
 
 import com.pocketagy.app.core.model.ApiError
+import com.pocketagy.app.core.model.AutomationItem
+import com.pocketagy.app.core.model.AutomationsResponse
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.ConversationsResponse
 import com.pocketagy.app.core.model.CreateConversationRequest
+import com.pocketagy.app.core.model.CrowdControlRunsResponse
 import com.pocketagy.app.core.model.DevicesResponse
 import com.pocketagy.app.core.model.ElicitationAnswerRequest
 import com.pocketagy.app.core.model.EngineKind
@@ -14,13 +17,18 @@ import com.pocketagy.app.core.model.ModelsResponse
 import com.pocketagy.app.core.model.PairExchangeRequest
 import com.pocketagy.app.core.model.PairExchangeResponse
 import com.pocketagy.app.core.model.PermissionDecisionRequest
+import com.pocketagy.app.core.model.PluginsResponse
+import com.pocketagy.app.core.model.ProjectDiffResponse
 import com.pocketagy.app.core.model.ProjectsResponse
 import com.pocketagy.app.core.model.QuotaSnapshot
 import com.pocketagy.app.core.model.SendMessageRequest
 import com.pocketagy.app.core.model.SendMessageResponse
 import com.pocketagy.app.core.model.StagedUpload
+import com.pocketagy.app.core.model.ToggleAutomationRequest
 import com.pocketagy.app.core.model.TranscriptResponse
 import com.pocketagy.app.core.model.UpdateConversationRequest
+import com.pocketagy.app.core.model.WorkspaceFileContent
+import com.pocketagy.app.core.model.WorkspaceFilesResponse
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.KSerializer
@@ -386,6 +394,110 @@ class BridgeApiClient(
                 .get()
                 .build(),
             serializer = QuotaSnapshot.serializer(),
+        )
+
+    suspend fun listAutomations(
+        baseUrl: String,
+        accessToken: String,
+    ): Result<AutomationsResponse> =
+        executeJson(
+            request = authedBuilder(urlBuilder(baseUrl, "api", "v1", "automations").build(), accessToken)
+                .get()
+                .build(),
+            serializer = AutomationsResponse.serializer(),
+        )
+
+    suspend fun setAutomationEnabled(
+        baseUrl: String,
+        accessToken: String,
+        automationId: String,
+        enabled: Boolean,
+    ): Result<AutomationItem> {
+        val payload = json.encodeToString(
+            ToggleAutomationRequest.serializer(),
+            ToggleAutomationRequest(enabled = enabled),
+        )
+        return executeJson(
+            request = authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "automations", automationId).build(),
+                accessToken,
+            )
+                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build(),
+            serializer = AutomationItem.serializer(),
+        )
+    }
+
+    suspend fun listPlugins(
+        baseUrl: String,
+        accessToken: String,
+    ): Result<PluginsResponse> =
+        executeJson(
+            request = authedBuilder(urlBuilder(baseUrl, "api", "v1", "plugins").build(), accessToken)
+                .get()
+                .build(),
+            serializer = PluginsResponse.serializer(),
+        )
+
+    suspend fun listCrowdControlRuns(
+        baseUrl: String,
+        accessToken: String,
+    ): Result<CrowdControlRunsResponse> =
+        executeJson(
+            request = authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "plugins", "crowd-control", "runs").build(),
+                accessToken,
+            )
+                .get()
+                .build(),
+            serializer = CrowdControlRunsResponse.serializer(),
+        )
+
+    suspend fun listProjectFiles(
+        baseUrl: String,
+        accessToken: String,
+        projectId: String,
+        path: String = "",
+    ): Result<WorkspaceFilesResponse> {
+        val url = urlBuilder(baseUrl, "api", "v1", "projects", projectId, "files").apply {
+            if (path.isNotBlank()) {
+                addQueryParameter("path", path)
+            }
+        }.build()
+        return executeJson(
+            request = authedBuilder(url, accessToken).get().build(),
+            serializer = WorkspaceFilesResponse.serializer(),
+        )
+    }
+
+    suspend fun readProjectFile(
+        baseUrl: String,
+        accessToken: String,
+        projectId: String,
+        path: String,
+    ): Result<WorkspaceFileContent> {
+        val url = urlBuilder(baseUrl, "api", "v1", "projects", projectId, "files", "content")
+            .addQueryParameter("path", path)
+            .build()
+        return executeJson(
+            request = authedBuilder(url, accessToken).get().build(),
+            serializer = WorkspaceFileContent.serializer(),
+        )
+    }
+
+    suspend fun getProjectDiff(
+        baseUrl: String,
+        accessToken: String,
+        projectId: String,
+    ): Result<ProjectDiffResponse> =
+        executeJson(
+            request = authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "projects", projectId, "diff").build(),
+                accessToken,
+            )
+                .get()
+                .build(),
+            serializer = ProjectDiffResponse.serializer(),
         )
 
     suspend fun uploadFile(

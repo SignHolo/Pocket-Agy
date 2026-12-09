@@ -7,6 +7,8 @@ import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.pocketagy.app.core.model.ConnectionConfig
+import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.ui.theme.ThemeMode
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -21,10 +23,13 @@ data class AppSettings(
     val selectedModelId: String? = null,
     val effort: String? = null,
     val backgroundMonitorEnabled: Boolean = false,
+    val lanUrl: String = ConnectionConfig.DEFAULT_BRIDGE_URL,
+    val remoteUrl: String = "",
+    val activeProfile: ConnectionProfile = ConnectionProfile.LAN,
 )
 
 /**
- * Persists user appearance and composer preferences in DataStore Preferences.
+ * Persists user appearance, composer, and connection profile preferences in DataStore Preferences.
  */
 class SettingsStore(private val context: Context) {
 
@@ -34,12 +39,20 @@ class SettingsStore(private val context: Context) {
             ThemeMode.entries.firstOrNull { it.name == name }
         } ?: ThemeMode.OBSIDIAN
 
+        val rawProfile = prefs[KEY_ACTIVE_PROFILE]
+        val activeProfile = rawProfile?.let { name ->
+            ConnectionProfile.entries.firstOrNull { it.name == name }
+        } ?: ConnectionProfile.LAN
+
         AppSettings(
             themeMode = themeMode,
             dynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
             selectedModelId = prefs[KEY_SELECTED_MODEL_ID],
             effort = prefs[KEY_EFFORT],
             backgroundMonitorEnabled = prefs[KEY_BACKGROUND_MONITOR] ?: false,
+            lanUrl = prefs[KEY_LAN_URL]?.takeIf { it.isNotBlank() } ?: ConnectionConfig.DEFAULT_BRIDGE_URL,
+            remoteUrl = prefs[KEY_REMOTE_URL] ?: "",
+            activeProfile = activeProfile,
         )
     }
 
@@ -81,11 +94,42 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun setLanUrl(url: String) {
+        context.settingsDataStore.edit { prefs ->
+            val cleaned = url.trim().trimEnd('/')
+            if (cleaned.isBlank()) {
+                prefs.remove(KEY_LAN_URL)
+            } else {
+                prefs[KEY_LAN_URL] = cleaned
+            }
+        }
+    }
+
+    suspend fun setRemoteUrl(url: String) {
+        context.settingsDataStore.edit { prefs ->
+            val cleaned = url.trim().trimEnd('/')
+            if (cleaned.isBlank()) {
+                prefs.remove(KEY_REMOTE_URL)
+            } else {
+                prefs[KEY_REMOTE_URL] = cleaned
+            }
+        }
+    }
+
+    suspend fun setActiveProfile(profile: ConnectionProfile) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_ACTIVE_PROFILE] = profile.name
+        }
+    }
+
     private companion object {
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
         val KEY_SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
         val KEY_EFFORT = stringPreferencesKey("effort")
         val KEY_BACKGROUND_MONITOR = booleanPreferencesKey("background_monitor_enabled")
+        val KEY_LAN_URL = stringPreferencesKey("lan_url")
+        val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
+        val KEY_ACTIVE_PROFILE = stringPreferencesKey("active_profile")
     }
 }

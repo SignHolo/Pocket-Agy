@@ -72,8 +72,8 @@ This roadmap sequences development from our verified **Phase 0 scaffold** throug
 
 ## Phase 5 — V1.1 / Phase 2 Expansion & Internet Access
 
-- **Internet Remote Access Guide & Presets**: One-click Tailscale Serve / Cloudflare Tunnel profile switching in Android Settings (LAN auto-fallback vs. HTTPS remote URL).
-- **Automations Management**: View, toggle, and inspect Antigravity 2.0 scheduled Sidecars (`~/.gemini/config/sidecars/`).
-- **Plugins & Crowd-Control Monitor Pane**: Sandboxed WebView/native cards rendering MCP App side-panel plugins (e.g., Crowd-Control Murder Monitor).
-- **Full Git Diff & Project File Tree Browser**: Syntax-highlighted unified/split diff viewer and read-only workspace file explorer inside Overview.
-- **Internet Push Notifications**: Optional UnifiedPush / self-hosted relay notifications when away from LAN Wi-Fi.
+- [x] **Internet Remote Access Guide & Presets**: Tailscale Serve / Cloudflare Tunnel setup guide ([`docs/REMOTE_ACCESS.md`](./REMOTE_ACCESS.md)) + LAN vs. Remote (HTTPS-only) profile switcher in Android Settings preserving the encrypted Bearer token and auto-reconnecting WebSocket.
+- [x] **Automations Management**: View and toggle Antigravity 2.0 Sidecars and scheduled automations (`~/.gemini/config/sidecars/` + `~/.gemini/config/config.json`) with remote protection for the active `pocket-agy` bridge sidecar (`409 SELF_SIDECAR_PROTECTED`).
+- [x] **Plugins & Crowd-Control Monitor Pane**: Installed plugins list (`~/.gemini/config/plugins/`) + Crowd-Control Runs dashboard viewer (`.crowd-control/runs/*/dashboard.md`) accessible straight from the Image 1 sidebar drawer.
+- [x] **Full Git Diff & Project File Tree Browser**: Path-contained workspace file explorer (with secret & binary blocking) and unified Git Diff viewer (`+add`/`-del` badges, color-coded diff lines, 1-tap copy) inside Overview.
+- [ ] **Internet Push Notifications (Future Backlog)**: Optional UnifiedPush / self-hosted relay notifications when away from LAN Wi-Fi without an active Foreground Service.

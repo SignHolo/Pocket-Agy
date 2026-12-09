@@ -1,9 +1,11 @@
 package com.pocketagy.app.data
 
+import com.pocketagy.app.core.model.AutomationItem
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.CreateConversationRequest
+import com.pocketagy.app.core.model.CrowdControlRunItem
 import com.pocketagy.app.core.model.ElicitationAnswerRequest
 import com.pocketagy.app.core.model.EngineCapabilities
 import com.pocketagy.app.core.model.EngineKind
@@ -12,6 +14,8 @@ import com.pocketagy.app.core.model.HostStatus
 import com.pocketagy.app.core.model.ModelOption
 import com.pocketagy.app.core.model.PairExchangeResponse
 import com.pocketagy.app.core.model.PairedDevice
+import com.pocketagy.app.core.model.PluginItem
+import com.pocketagy.app.core.model.ProjectDiffResponse
 import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.QuotaSnapshot
 import com.pocketagy.app.core.model.RunState
@@ -21,6 +25,8 @@ import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.StagedUpload
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.core.model.UpdateConversationRequest
+import com.pocketagy.app.core.model.WorkspaceFileContent
+import com.pocketagy.app.core.model.WorkspaceFilesResponse
 import com.pocketagy.app.core.network.BridgeApiClient
 import com.pocketagy.app.core.network.BridgeApiException
 import com.pocketagy.app.core.network.BridgeWebSocket
@@ -128,6 +134,17 @@ class PocketAgyRepository @Inject constructor(
         socket.disconnect()
         connectionStore.clearToken()
         dao.clearAll()
+    }
+
+    suspend fun switchBaseUrl(newBaseUrl: String): Result<Unit> = runCatching {
+        val normalized = newBaseUrl.trim().trimEnd('/')
+        connectionStore.updateBaseUrl(normalized)
+        val config = connectionStore.connectionFlow.first()
+        val token = config.accessToken
+        socket.disconnect()
+        if (!token.isNullOrBlank()) {
+            socket.connect(normalized, token)
+        }
     }
 
     suspend fun refreshProjects(): Result<List<ProjectItem>> = runCatching {
@@ -333,6 +350,50 @@ class PocketAgyRepository @Inject constructor(
             requestId = requestId,
             body = ElicitationAnswerRequest(answers = answers),
         ).getOrThrow()
+    }
+
+    suspend fun listAutomations(): Result<List<AutomationItem>> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.listAutomations(baseUrl, token).getOrThrow().automations
+    }
+
+    suspend fun setAutomationEnabled(
+        automationId: String,
+        enabled: Boolean,
+    ): Result<AutomationItem> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.setAutomationEnabled(baseUrl, token, automationId, enabled).getOrThrow()
+    }
+
+    suspend fun listPlugins(): Result<List<PluginItem>> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.listPlugins(baseUrl, token).getOrThrow().plugins
+    }
+
+    suspend fun listCrowdControlRuns(): Result<List<CrowdControlRunItem>> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.listCrowdControlRuns(baseUrl, token).getOrThrow().runs
+    }
+
+    suspend fun listProjectFiles(
+        projectId: String,
+        path: String = "",
+    ): Result<WorkspaceFilesResponse> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.listProjectFiles(baseUrl, token, projectId, path).getOrThrow()
+    }
+
+    suspend fun readProjectFile(
+        projectId: String,
+        path: String,
+    ): Result<WorkspaceFileContent> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.readProjectFile(baseUrl, token, projectId, path).getOrThrow()
+    }
+
+    suspend fun getProjectDiff(projectId: String): Result<ProjectDiffResponse> = runCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.getProjectDiff(baseUrl, token, projectId).getOrThrow()
     }
 
     suspend fun watchConversation(conversationId: String): Result<Unit> = runCatching {

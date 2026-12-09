@@ -51,6 +51,7 @@ import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.voice.VoiceDictationController
 import com.pocketagy.app.core.voice.mergeDictatedText
+import com.pocketagy.app.ui.automations.AutomationsScreen
 import com.pocketagy.app.ui.chat.ChatScreen
 import com.pocketagy.app.ui.chat.acp.AcpElicitationSheet
 import com.pocketagy.app.ui.chat.acp.AcpPermissionSheet
@@ -61,17 +62,24 @@ import com.pocketagy.app.ui.drawer.ProjectDrawerContent
 import com.pocketagy.app.ui.overview.ArtifactReaderDialog
 import com.pocketagy.app.ui.overview.OverviewBottomSheet
 import com.pocketagy.app.ui.pairing.PairingScreen
+import com.pocketagy.app.ui.plugins.PluginsScreen
+import com.pocketagy.app.ui.plugins.PluginsTab
 import com.pocketagy.app.ui.settings.SettingsScreen
 import com.pocketagy.app.ui.viewmodel.AppViewModel
 import com.pocketagy.app.ui.viewmodel.ChatViewModel
 import com.pocketagy.app.ui.viewmodel.PairingViewModel
+import com.pocketagy.app.ui.viewmodel.Phase5ViewModel
 import com.pocketagy.app.ui.viewmodel.SettingsViewModel
+import com.pocketagy.app.ui.workspace.ProjectDiffDialog
+import com.pocketagy.app.ui.workspace.ProjectFilesDialog
 import kotlinx.coroutines.launch
 
 private enum class RootScreen {
     CHAT,
     PAIRING,
     SETTINGS,
+    AUTOMATIONS,
+    PLUGINS,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -83,6 +91,7 @@ fun PocketAgyRoot(
     chatViewModel: ChatViewModel = hiltViewModel(),
     pairingViewModel: PairingViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel(),
+    phase5ViewModel: Phase5ViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
     val appState by appViewModel.uiState.collectAsStateWithLifecycle()
@@ -90,13 +99,18 @@ fun PocketAgyRoot(
     val pairingState by pairingViewModel.uiState.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val settingsConnection by settingsViewModel.connection.collectAsStateWithLifecycle()
+    val profileError by settingsViewModel.profileError.collectAsStateWithLifecycle()
+    val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
     val scope = rememberCoroutineScope()
 
     var currentScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var returnScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
+    var pluginsInitialTab by rememberSaveable { mutableStateOf(PluginsTab.INSTALLED) }
     var showOverviewSheet by remember { mutableStateOf(false) }
+    var showDiffDialog by remember { mutableStateOf(false) }
+    var showFilesDialog by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var actionSheetItem by remember { mutableStateOf<DrawerConversationItem?>(null) }
 
@@ -206,7 +220,11 @@ fun PocketAgyRoot(
         }
     }
 
-    BackHandler(enabled = currentScreen == RootScreen.SETTINGS) {
+    BackHandler(
+        enabled = currentScreen == RootScreen.SETTINGS ||
+            currentScreen == RootScreen.AUTOMATIONS ||
+            currentScreen == RootScreen.PLUGINS,
+    ) {
         currentScreen = RootScreen.CHAT
     }
 
@@ -244,6 +262,17 @@ fun PocketAgyRoot(
                 hostUrl = settingsConnection.baseUrl,
                 hostName = settingsConnection.hostName,
                 isPaired = settingsConnection.isPaired,
+                activeProfile = settings.activeProfile,
+                lanUrl = settings.lanUrl,
+                remoteUrl = settings.remoteUrl,
+                profileError = profileError,
+                onSelectProfile = { profile ->
+                    settingsViewModel.selectConnectionProfile(profile) {
+                        appViewModel.refreshAll()
+                    }
+                },
+                onSaveRemoteUrl = settingsViewModel::saveRemoteUrl,
+                onClearProfileError = settingsViewModel::clearProfileError,
                 onThemeModeChange = settingsViewModel::setThemeMode,
                 onDynamicColorChange = settingsViewModel::setDynamicColor,
                 onBackgroundMonitorChange = { enabled ->
@@ -278,6 +307,30 @@ fun PocketAgyRoot(
             )
         }
 
+        RootScreen.AUTOMATIONS -> {
+            AutomationsScreen(
+                automations = phase5State.automations,
+                isLoading = phase5State.isLoadingAutomations,
+                togglingId = phase5State.togglingAutomationId,
+                errorMessage = phase5State.automationsError,
+                onRefresh = phase5ViewModel::loadAutomations,
+                onToggle = phase5ViewModel::toggleAutomation,
+                onBack = { currentScreen = RootScreen.CHAT },
+            )
+        }
+
+        RootScreen.PLUGINS -> {
+            PluginsScreen(
+                initialTab = pluginsInitialTab,
+                plugins = phase5State.plugins,
+                crowdControlRuns = phase5State.crowdControlRuns,
+                isLoading = phase5State.isLoadingPlugins,
+                errorMessage = phase5State.pluginsError,
+                onRefresh = phase5ViewModel::loadPluginsAndRuns,
+                onBack = { currentScreen = RootScreen.CHAT },
+            )
+        }
+
         RootScreen.CHAT -> {
             val activeConversation = chatState.activeConversationId?.let { id ->
                 appState.conversationsById[id]
@@ -303,6 +356,23 @@ fun PocketAgyRoot(
                         onNewConversation = {
                             chatViewModel.startNewConversation()
                             scope.launch { drawerState.close() }
+                        },
+                        onOpenAutomations = {
+                            scope.launch { drawerState.close() }
+                            phase5ViewModel.loadAutomations()
+                            currentScreen = RootScreen.AUTOMATIONS
+                        },
+                        onOpenPlugins = {
+                            scope.launch { drawerState.close() }
+                            pluginsInitialTab = PluginsTab.INSTALLED
+                            phase5ViewModel.loadPluginsAndRuns()
+                            currentScreen = RootScreen.PLUGINS
+                        },
+                        onOpenCrowdControl = {
+                            scope.launch { drawerState.close() }
+                            pluginsInitialTab = PluginsTab.CROWD_CONTROL
+                            phase5ViewModel.loadPluginsAndRuns()
+                            currentScreen = RootScreen.PLUGINS
                         },
                         onSelectConversation = { item ->
                             chatViewModel.openConversation(item.id)
@@ -448,14 +518,68 @@ fun PocketAgyRoot(
                     OverviewBottomSheet(
                         engine = activeConversation?.engine ?: chatState.selectedEngine,
                         projectName = activeProjectName,
+                        hasProject = !activeProjectId.isNullOrBlank(),
                         overview = chatState.overview,
                         isLoading = chatState.isLoadingOverview,
                         onRefresh = chatViewModel::refreshOverview,
+                        onOpenDiff = {
+                            val pid = activeProjectId ?: return@OverviewBottomSheet
+                            showOverviewSheet = false
+                            showDiffDialog = true
+                            phase5ViewModel.loadProjectDiff(pid)
+                        },
+                        onOpenFiles = {
+                            val pid = activeProjectId ?: return@OverviewBottomSheet
+                            showOverviewSheet = false
+                            showFilesDialog = true
+                            phase5ViewModel.loadProjectFiles(pid, "")
+                        },
                         onOpenArtifact = { path ->
                             showOverviewSheet = false
                             chatViewModel.openArtifact(path)
                         },
                         onDismiss = { showOverviewSheet = false },
+                    )
+                }
+
+                if (showDiffDialog && !activeProjectId.isNullOrBlank()) {
+                    ProjectDiffDialog(
+                        projectName = activeProjectName,
+                        diff = phase5State.diffResponse,
+                        isLoading = phase5State.isLoadingDiff,
+                        error = phase5State.diffError,
+                        onRefresh = { phase5ViewModel.loadProjectDiff(activeProjectId) },
+                        onDismiss = {
+                            showDiffDialog = false
+                            phase5ViewModel.clearDiffState()
+                        },
+                    )
+                }
+
+                if (showFilesDialog && !activeProjectId.isNullOrBlank()) {
+                    ProjectFilesDialog(
+                        projectName = activeProjectName,
+                        currentPath = phase5State.filesPath,
+                        entries = phase5State.fileEntries,
+                        isLoadingList = phase5State.isLoadingFiles,
+                        listError = phase5State.filesError,
+                        openedFile = phase5State.openedFile,
+                        isLoadingFile = phase5State.isLoadingFileContent,
+                        fileError = phase5State.fileContentError,
+                        onNavigateDir = { dirPath ->
+                            phase5ViewModel.loadProjectFiles(activeProjectId, dirPath)
+                        },
+                        onOpenFile = { filePath ->
+                            phase5ViewModel.openProjectFile(activeProjectId, filePath)
+                        },
+                        onCloseFile = phase5ViewModel::closeProjectFile,
+                        onRefresh = {
+                            phase5ViewModel.loadProjectFiles(activeProjectId, phase5State.filesPath)
+                        },
+                        onDismiss = {
+                            showFilesDialog = false
+                            phase5ViewModel.clearFilesState()
+                        },
                     )
                 }
 

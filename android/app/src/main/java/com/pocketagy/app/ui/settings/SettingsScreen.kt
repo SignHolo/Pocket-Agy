@@ -20,13 +20,18 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -36,6 +41,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -45,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.ThemeMode
@@ -58,6 +65,13 @@ fun SettingsScreen(
     hostUrl: String,
     hostName: String?,
     isPaired: Boolean,
+    activeProfile: ConnectionProfile,
+    lanUrl: String,
+    remoteUrl: String,
+    profileError: String?,
+    onSelectProfile: (ConnectionProfile) -> Unit,
+    onSaveRemoteUrl: (String) -> Unit,
+    onClearProfileError: () -> Unit,
     onThemeModeChange: (ThemeMode) -> Unit,
     onDynamicColorChange: (Boolean) -> Unit,
     onBackgroundMonitorChange: (Boolean) -> Unit,
@@ -66,6 +80,13 @@ fun SettingsScreen(
     onBack: () -> Unit,
 ) {
     var showUnpairConfirm by remember { mutableStateOf(false) }
+    var remoteUrlDraft by remember { mutableStateOf(remoteUrl) }
+
+    LaunchedEffect(remoteUrl) {
+        if (remoteUrl.isNotBlank() && remoteUrl != remoteUrlDraft) {
+            remoteUrlDraft = remoteUrl
+        }
+    }
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -158,6 +179,97 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Text(
+                        text = "Connection Profile",
+                        style = MaterialTheme.typography.titleSmall,
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        FilterChip(
+                            selected = activeProfile == ConnectionProfile.LAN,
+                            onClick = { onSelectProfile(ConnectionProfile.LAN) },
+                            label = { Text("LAN (Local)") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Lan,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                        FilterChip(
+                            selected = activeProfile == ConnectionProfile.REMOTE,
+                            onClick = { onSelectProfile(ConnectionProfile.REMOTE) },
+                            label = { Text("Remote (HTTPS)") },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+
+                    Text(
+                        text = "LAN: $lanUrl",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+
+                    OutlinedTextField(
+                        value = remoteUrlDraft,
+                        onValueChange = {
+                            remoteUrlDraft = it
+                            if (!profileError.isNullOrBlank()) {
+                                onClearProfileError()
+                            }
+                        },
+                        label = { Text("Remote HTTPS URL") },
+                        placeholder = { Text("https://laptop.tailnet.ts.net") },
+                        singleLine = true,
+                        isError = !profileError.isNullOrBlank(),
+                        supportingText = {
+                            if (!profileError.isNullOrBlank()) {
+                                Text(text = profileError, color = StatusError)
+                            } else {
+                                Text("Use Tailscale Serve or Cloudflare Tunnel over HTTPS/WSS.")
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.End,
+                    ) {
+                        Button(
+                            onClick = { onSaveRemoteUrl(remoteUrlDraft) },
+                            enabled = remoteUrlDraft.isNotBlank(),
+                            shape = RoundedCornerShape(10.dp),
+                        ) {
+                            Text("Save Remote URL")
+                        }
+                    }
                 }
             }
 

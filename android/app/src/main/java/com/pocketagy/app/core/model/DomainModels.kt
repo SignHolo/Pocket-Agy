@@ -290,3 +290,94 @@ data class ElicitationQuestion(
 data class ElicitationAnswerRequest(
     val answers: Map<String, JsonElement> = emptyMap(),
 )
+
+@Serializable
+data class AutomationItem(
+    val id: String,
+    val displayName: String,
+    val description: String = "",
+    val enabled: Boolean = false,
+    val isScheduled: Boolean = false,
+    val cronExpression: String? = null,
+    val restartPolicy: String = "always",
+    val projectId: String? = null,
+    val isSelf: Boolean = false,
+)
+
+@Serializable
+data class AutomationsResponse(
+    val automations: List<AutomationItem> = emptyList(),
+)
+
+@Serializable
+data class ToggleAutomationRequest(
+    val enabled: Boolean,
+)
+
+@Serializable
+data class PluginItem(
+    val id: String,
+    val name: String,
+    val description: String = "",
+    val version: String? = null,
+    val enabled: Boolean = true,
+    val hasUiPanel: Boolean = false,
+)
+
+@Serializable
+data class PluginsResponse(
+    val plugins: List<PluginItem> = emptyList(),
+)
+
+@Serializable
+data class CrowdControlRunItem(
+    val runId: String,
+    val projectId: String,
+    val projectName: String,
+    val status: String = "UNKNOWN",
+    val updatedAt: String = "",
+    val summaryMarkdown: String = "",
+)
+
+@Serializable
+data class CrowdControlRunsResponse(
+    val runs: List<CrowdControlRunItem> = emptyList(),
+)
+
+@Serializable
+data class WorkspaceFileEntry(
+    val name: String,
+    val relativePath: String,
+    val isDirectory: Boolean = false,
+    val sizeBytes: Long = 0L,
+)
+
+@Serializable
+data class WorkspaceFilesResponse(
+    val projectId: String,
+    val path: String = "",
+    val entries: List<WorkspaceFileEntry> = emptyList(),
+)
+
+@Serializable
+data class WorkspaceFileContent(
+    val relativePath: String,
+    val content: String = "",
+    val sizeBytes: Long = 0L,
+)
+
+@Serializable
+data class GitDiffFile(
+    val path: String,
+    val status: String = "M",
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val unifiedDiff: String = "",
+)
+
+@Serializable
+data class ProjectDiffResponse(
+    val projectId: String,
+    val branch: String? = null,
+    val files: List<GitDiffFile> = emptyList(),
+)

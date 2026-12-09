@@ -34,9 +34,12 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
@@ -58,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
@@ -80,6 +84,9 @@ fun ProjectDrawerContent(
     quota: QuotaUi,
     nowMillis: Long,
     onNewConversation: () -> Unit,
+    onOpenAutomations: () -> Unit,
+    onOpenPlugins: () -> Unit,
+    onOpenCrowdControl: () -> Unit,
     onSelectConversation: (DrawerConversationItem) -> Unit,
     onConversationLongPress: (DrawerConversationItem) -> Unit,
     onOpenSettings: () -> Unit,
@@ -216,7 +223,26 @@ fun ProjectDrawerContent(
                 )
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Primary Sidebar Navigation Rows (matching Antigravity 2.0 sidebar)
+            DrawerNavRow(
+                icon = Icons.Rounded.Schedule,
+                label = "Automations",
+                onClick = onOpenAutomations,
+            )
+            DrawerNavRow(
+                icon = Icons.Rounded.Extension,
+                label = "Plugins",
+                onClick = onOpenPlugins,
+            )
+            DrawerNavRow(
+                icon = Icons.Rounded.Hub,
+                label = "Crowd-Control",
+                onClick = onOpenCrowdControl,
+            )
+
+            Spacer(modifier = Modifier.height(8.dp))
 
             // Real Search Field
             DrawerSearchField(
@@ -364,6 +390,37 @@ fun ProjectDrawerContent(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DrawerNavRow(
+    icon: ImageVector,
+    label: String,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 8.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(17.dp),
+        )
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
     }
 }
 

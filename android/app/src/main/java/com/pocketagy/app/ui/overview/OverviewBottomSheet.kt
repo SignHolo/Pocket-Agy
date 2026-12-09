@@ -28,11 +28,14 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -80,9 +83,12 @@ import kotlinx.coroutines.delay
 fun OverviewBottomSheet(
     engine: EngineKind,
     projectName: String,
+    hasProject: Boolean,
     overview: ConversationOverview?,
     isLoading: Boolean,
     onRefresh: () -> Unit,
+    onOpenDiff: () -> Unit,
+    onOpenFiles: () -> Unit,
     onOpenArtifact: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -195,6 +201,40 @@ fun OverviewBottomSheet(
                             }
                         }
                     }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                FilledTonalButton(
+                    onClick = onOpenDiff,
+                    enabled = hasProject,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Difference,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Review Diff", maxLines = 1)
+                }
+                FilledTonalButton(
+                    onClick = onOpenFiles,
+                    enabled = hasProject,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FolderOpen,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                    )
+                    Spacer(modifier = Modifier.size(6.dp))
+                    Text("Browse Files", maxLines = 1)
                 }
             }
 
