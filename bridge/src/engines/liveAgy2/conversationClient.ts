@@ -216,7 +216,7 @@ export class ConversationServiceClient {
     this.baseUrl = buildBaseUrl(options.lsAddress);
     this.csrfToken = options.csrfToken;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.timeoutMs = options.timeoutMs ?? 90_000;
   }
 
   public async listConversations(

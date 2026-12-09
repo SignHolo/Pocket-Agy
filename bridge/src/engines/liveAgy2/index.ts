@@ -1,3 +1,4 @@
+import path from "node:path";
 import type { BridgeConfig } from "../../config.js";
 import type { ConversationSummary, EngineAdapter } from "../types.js";
 import {
@@ -8,6 +9,10 @@ import {
   type SendMessageAsUserInput,
   type SendMessageResult,
 } from "./agentApiRunner.js";
+import {
+  ConversationCache,
+  type ConversationCacheOptions,
+} from "./conversationCache.js";
 import {
   ConversationServiceClient,
   ConversationServiceError,
@@ -20,10 +25,12 @@ import {
 export {
   AgentApiError,
   AgentApiRunner,
+  ConversationCache,
   ConversationServiceClient,
   ConversationServiceError,
   LIVE_AGY2_CAPABILITIES,
   type AgentApiRunnerOptions,
+  type ConversationCacheOptions,
   type CreateConversationInput,
   type ExecFileImpl,
   type ListConversationsInput,
@@ -66,6 +73,7 @@ export class LiveAgy2Engine implements EngineAdapter {
 
   private readonly client: ConversationServiceClient | null;
   private readonly agentApi: AgentApiRunner | null;
+  private cache: ConversationCache | null = null;
 
   public constructor(
     private readonly config: BridgeConfig,
@@ -105,23 +113,50 @@ export class LiveAgy2Engine implements EngineAdapter {
     );
   }
 
+  public async enableCacheAndWarmup(
+    options?: Partial<ConversationCacheOptions>,
+  ): Promise<void> {
+    if (!this.isReady() || !this.client) {
+      return;
+    }
+    if (!this.cache) {
+      this.cache = new ConversationCache(this.client, {
+        cacheFilePath: path.join(this.config.dataDir, "conversations-cache.json"),
+        ...options,
+      });
+    }
+    await this.cache.loadFromDisk();
+    this.cache.startBackgroundSync();
+  }
+
+  public stopBackgroundSync(): void {
+    this.cache?.stopBackgroundSync();
+  }
+
   public async listConversations(
     options?: ListConversationsInput,
   ): Promise<{ conversations: ConversationSummary[]; nextPageToken: string | null }> {
     const { client } = this.ensureReady();
+    if (this.cache) {
+      return this.cache.listConversations(options);
+    }
     return client.listConversations(options);
   }
 
   public async getConversation(conversationId: string): Promise<ConversationSummary> {
     const { client } = this.ensureReady();
-    return client.getConversation(conversationId);
+    const summary = await client.getConversation(conversationId);
+    this.cache?.upsert(summary);
+    return summary;
   }
 
   public async createConversation(
     input?: CreateConversationInput,
   ): Promise<ConversationSummary> {
     const { client } = this.ensureReady();
-    return client.createConversation(input);
+    const created = await client.createConversation(input);
+    this.cache?.upsert(created);
+    return created;
   }
 
   public async updateConversation(
@@ -129,12 +164,15 @@ export class LiveAgy2Engine implements EngineAdapter {
     patch: UpdateConversationInput,
   ): Promise<ConversationSummary> {
     const { client } = this.ensureReady();
-    return client.updateConversation(conversationId, patch);
+    const updated = await client.updateConversation(conversationId, patch);
+    this.cache?.upsert(updated);
+    return updated;
   }
 
   public async deleteConversation(conversationId: string): Promise<void> {
     const { client } = this.ensureReady();
-    return client.deleteConversation(conversationId);
+    await client.deleteConversation(conversationId);
+    this.cache?.remove(conversationId);
   }
 
   public async sendMessage(

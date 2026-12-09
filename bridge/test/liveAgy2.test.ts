@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { loadConfig } from "../src/config.js";
 import {
@@ -7,6 +10,7 @@ import {
   resolveAgentApiCommand,
   type ExecFileImpl,
 } from "../src/engines/liveAgy2/agentApiRunner.js";
+import { ConversationCache } from "../src/engines/liveAgy2/conversationCache.js";
 import {
   ConversationServiceClient,
   ConversationServiceError,
@@ -578,5 +582,87 @@ describe("LiveAgy2Engine", () => {
     });
     expect(sent.conversationId).toBe("conv-live-1");
     expect(sent.stdout).toContain("send-message --as-user --model=user-selected-model");
+  });
+
+  it("progressively caches paginated ListConversations, serves instant filtered reads, and persists snapshots to disk", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-agy-cache-"));
+    const cacheFilePath = path.join(tmpDir, "conversations-cache.json");
+
+    let callCount = 0;
+    const fetchMock: typeof fetch = async (_input, init) => {
+      callCount += 1;
+      const body = JSON.parse(String(init?.body ?? "{}")) as { pageToken?: string };
+      if (!body.pageToken) {
+        return new Response(
+          JSON.stringify({
+            conversations: [
+              {
+                id: "conv-p1",
+                metadata: { projectId: "proj-a", createTime: "2026-12-09T01:00:00Z" },
+                annotations: { title: "Page 1 Session" },
+                state: { runState: "RUN_STATE_IDLE", updateTime: "2026-12-09T02:00:00Z" },
+              },
+            ],
+            nextPageToken: "tok-2",
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          conversations: [
+            {
+              id: "conv-p2",
+              metadata: { projectId: "proj-b", createTime: "2026-12-08T01:00:00Z" },
+              annotations: { title: "Page 2 Session" },
+              state: { runState: "RUN_STATE_IDLE", updateTime: "2026-12-08T02:00:00Z" },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    };
+
+    try {
+      const client = new ConversationServiceClient({
+        lsAddress: TEST_LS_ADDRESS,
+        csrfToken: TEST_CSRF_TOKEN,
+        fetchImpl: fetchMock,
+      });
+      const cache = new ConversationCache(client, {
+        cacheFilePath,
+        pageSize: 1,
+        maxPages: 4,
+        staleAfterMs: 60_000,
+      });
+
+      const refreshPromise = cache.triggerBackgroundRefresh();
+      await refreshPromise;
+
+      expect(callCount).toBe(2);
+      const all = await cache.listConversations({ pageSize: 10 });
+      expect(all.conversations.map((c) => c.id)).toEqual(["conv-p1", "conv-p2"]);
+
+      const projB = await cache.listConversations({ projectId: "proj-b" });
+      expect(projB.conversations.map((c) => c.id)).toEqual(["conv-p2"]);
+
+      // Disk snapshot restores immediately into a fresh cache without calling upstream
+      const coldClient = new ConversationServiceClient({
+        lsAddress: TEST_LS_ADDRESS,
+        csrfToken: TEST_CSRF_TOKEN,
+        fetchImpl: async () => {
+          throw new Error("Should not hit upstream while warm from disk");
+        },
+      });
+      const restored = new ConversationCache(coldClient, {
+        cacheFilePath,
+        staleAfterMs: 60_000,
+      });
+      await restored.loadFromDisk();
+      const fromDisk = await restored.listConversations({ pageSize: 10 });
+      expect(fromDisk.conversations).toHaveLength(2);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

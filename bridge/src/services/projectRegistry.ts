@@ -12,6 +12,11 @@ const rawProjectSchema = z.object({
         .array(
           z.object({
             folderUri: z.string().optional(),
+            gitFolder: z
+              .object({
+                folderUri: z.string().optional(),
+              })
+              .optional(),
           }),
         )
         .optional(),
@@ -62,7 +67,7 @@ export async function loadProjects(projectsDir: string): Promise<ProjectItem[]> 
         continue;
       }
       const folders = (parsed.data.projectResources?.resources ?? [])
-        .map((res) => res.folderUri)
+        .map((res) => res.folderUri ?? res.gitFolder?.folderUri)
         .filter((uri): uri is string => typeof uri === "string" && uri.length > 0)
         .map(fileUriToLocalPath);
 

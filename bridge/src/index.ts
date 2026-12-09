@@ -3,8 +3,17 @@ import { createServer } from "./server.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const { app, pairing } = await createServer(config);
+  const { app, pairing, liveEngine } = await createServer(config);
   await pairing.load();
+  await liveEngine.enableCacheAndWarmup({
+    onLog: (level, msg, meta) => {
+      if (level === "warn") {
+        app.log.warn(meta ?? {}, msg);
+      } else {
+        app.log.info(meta ?? {}, msg);
+      }
+    },
+  });
 
   let shuttingDown = false;
   const shutdown = async (signal: string) => {
