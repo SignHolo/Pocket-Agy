@@ -28,9 +28,6 @@ export interface BridgeConfig {
   readonly antigravityCsrfToken: string | undefined;
   readonly dataDir: string;
   readonly projectsDir: string;
-  readonly sidecarsDir: string;
-  readonly pluginsDir: string;
-  readonly globalConfigPath: string;
   readonly antigravityBrainDir: string;
   readonly uploadsDir: string;
   readonly protocolVersion: string;
@@ -58,9 +55,6 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): BridgeConfig {
     antigravityCsrfToken: parsed.ANTIGRAVITY_CSRF_TOKEN,
     dataDir,
     projectsDir: path.join(homeDir, ".gemini", "config", "projects"),
-    sidecarsDir: path.join(homeDir, ".gemini", "config", "sidecars"),
-    pluginsDir: path.join(homeDir, ".gemini", "config", "plugins"),
-    globalConfigPath: path.join(homeDir, ".gemini", "config", "config.json"),
     antigravityBrainDir: path.join(homeDir, ".gemini", "antigravity", "brain"),
     uploadsDir: path.join(dataDir, "uploads"),
     protocolVersion: "1.0.0",

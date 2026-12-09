@@ -63,6 +63,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.ui.theme.LocalAppearanceConfig
 import com.pocketagy.app.ui.theme.StatusError
 
 @Composable
@@ -123,12 +124,20 @@ fun PillComposer(
             )
         }
 
+        val appearance = LocalAppearanceConfig.current
+        val composerAlpha = if (appearance.hasActiveWallpaper) {
+            appearance.bubbleOpacity.coerceIn(0.74f, 0.96f)
+        } else {
+            1f
+        }
+        val composerRadius = (appearance.bubbleCornerRadiusDp + 4f).coerceIn(14f, 28f).dp
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(24.dp))
-                .background(MaterialTheme.colorScheme.surfaceVariant)
-                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(24.dp))
+                .clip(RoundedCornerShape(composerRadius))
+                .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = composerAlpha))
+                .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.85f), RoundedCornerShape(composerRadius))
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             AnimatedVisibility(visible = attachments.isNotEmpty()) {

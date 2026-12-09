@@ -5,11 +5,20 @@ import androidx.datastore.core.DataStore
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
+import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.network.ConnectionProfile
+import com.pocketagy.app.ui.theme.AccentPreset
+import com.pocketagy.app.ui.theme.AppFontFamily
+import com.pocketagy.app.ui.theme.AppearanceConfig
+import com.pocketagy.app.ui.theme.BubbleStyle
+import com.pocketagy.app.ui.theme.CodeThemePreset
+import com.pocketagy.app.ui.theme.MessageDensity
 import com.pocketagy.app.ui.theme.ThemeMode
+import com.pocketagy.app.ui.theme.WallpaperKind
+import com.pocketagy.app.ui.theme.WallpaperPreset
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -20,6 +29,7 @@ private val Context.settingsDataStore: DataStore<Preferences> by preferencesData
 data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.OBSIDIAN,
     val dynamicColor: Boolean = false,
+    val appearance: AppearanceConfig = AppearanceConfig.Default,
     val selectedModelId: String? = null,
     val effort: String? = null,
     val backgroundMonitorEnabled: Boolean = false,
@@ -44,9 +54,43 @@ class SettingsStore(private val context: Context) {
             ConnectionProfile.entries.firstOrNull { it.name == name }
         } ?: ConnectionProfile.LAN
 
+        val defaults = AppearanceConfig.Default
+        val appearance = AppearanceConfig(
+            wallpaperKind = prefs[KEY_WALLPAPER_KIND]?.let { name ->
+                WallpaperKind.entries.firstOrNull { it.name == name }
+            } ?: defaults.wallpaperKind,
+            wallpaperPreset = WallpaperPreset.fromId(prefs[KEY_WALLPAPER_PRESET]),
+            customWallpaperPath = prefs[KEY_CUSTOM_WALLPAPER_PATH]?.takeIf { it.isNotBlank() },
+            wallpaperBlurDp = prefs[KEY_WALLPAPER_BLUR] ?: defaults.wallpaperBlurDp,
+            wallpaperBrightness = prefs[KEY_WALLPAPER_BRIGHTNESS] ?: defaults.wallpaperBrightness,
+            accentPreset = prefs[KEY_ACCENT_PRESET]?.let { name ->
+                AccentPreset.entries.firstOrNull { it.name == name }
+            } ?: defaults.accentPreset,
+            bubbleStyle = prefs[KEY_BUBBLE_STYLE]?.let { name ->
+                BubbleStyle.entries.firstOrNull { it.name == name }
+            } ?: defaults.bubbleStyle,
+            bubbleOpacity = prefs[KEY_BUBBLE_OPACITY] ?: defaults.bubbleOpacity,
+            bubbleCornerRadiusDp = prefs[KEY_BUBBLE_RADIUS] ?: defaults.bubbleCornerRadiusDp,
+            assistantBubbleEnabled = prefs[KEY_ASSISTANT_BUBBLE] ?: defaults.assistantBubbleEnabled,
+            messageDensity = prefs[KEY_MESSAGE_DENSITY]?.let { name ->
+                MessageDensity.entries.firstOrNull { it.name == name }
+            } ?: defaults.messageDensity,
+            fontFamily = prefs[KEY_FONT_FAMILY]?.let { name ->
+                AppFontFamily.entries.firstOrNull { it.name == name }
+            } ?: defaults.fontFamily,
+            fontScale = prefs[KEY_FONT_SCALE] ?: defaults.fontScale,
+            lineHeightMultiplier = prefs[KEY_LINE_HEIGHT] ?: defaults.lineHeightMultiplier,
+            codeTheme = prefs[KEY_CODE_THEME]?.let { name ->
+                CodeThemePreset.entries.firstOrNull { it.name == name }
+            } ?: defaults.codeTheme,
+            showCodeLineNumbers = prefs[KEY_CODE_LINE_NUMBERS] ?: defaults.showCodeLineNumbers,
+            wrapCodeLines = prefs[KEY_CODE_WRAP] ?: defaults.wrapCodeLines,
+        ).normalized()
+
         AppSettings(
             themeMode = themeMode,
             dynamicColor = prefs[KEY_DYNAMIC_COLOR] ?: false,
+            appearance = appearance,
             selectedModelId = prefs[KEY_SELECTED_MODEL_ID],
             effort = prefs[KEY_EFFORT],
             backgroundMonitorEnabled = prefs[KEY_BACKGROUND_MONITOR] ?: false,
@@ -66,6 +110,37 @@ class SettingsStore(private val context: Context) {
         context.settingsDataStore.edit { prefs ->
             prefs[KEY_DYNAMIC_COLOR] = enabled
         }
+    }
+
+    suspend fun updateAppearance(config: AppearanceConfig) {
+        val normalized = config.normalized()
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_WALLPAPER_KIND] = normalized.wallpaperKind.name
+            prefs[KEY_WALLPAPER_PRESET] = normalized.wallpaperPreset.id
+            if (normalized.customWallpaperPath.isNullOrBlank()) {
+                prefs.remove(KEY_CUSTOM_WALLPAPER_PATH)
+            } else {
+                prefs[KEY_CUSTOM_WALLPAPER_PATH] = normalized.customWallpaperPath
+            }
+            prefs[KEY_WALLPAPER_BLUR] = normalized.wallpaperBlurDp
+            prefs[KEY_WALLPAPER_BRIGHTNESS] = normalized.wallpaperBrightness
+            prefs[KEY_ACCENT_PRESET] = normalized.accentPreset.name
+            prefs[KEY_BUBBLE_STYLE] = normalized.bubbleStyle.name
+            prefs[KEY_BUBBLE_OPACITY] = normalized.bubbleOpacity
+            prefs[KEY_BUBBLE_RADIUS] = normalized.bubbleCornerRadiusDp
+            prefs[KEY_ASSISTANT_BUBBLE] = normalized.assistantBubbleEnabled
+            prefs[KEY_MESSAGE_DENSITY] = normalized.messageDensity.name
+            prefs[KEY_FONT_FAMILY] = normalized.fontFamily.name
+            prefs[KEY_FONT_SCALE] = normalized.fontScale
+            prefs[KEY_LINE_HEIGHT] = normalized.lineHeightMultiplier
+            prefs[KEY_CODE_THEME] = normalized.codeTheme.name
+            prefs[KEY_CODE_LINE_NUMBERS] = normalized.showCodeLineNumbers
+            prefs[KEY_CODE_WRAP] = normalized.wrapCodeLines
+        }
+    }
+
+    suspend fun resetAppearance() {
+        updateAppearance(AppearanceConfig.Default)
     }
 
     suspend fun setSelectedModelId(modelId: String?) {
@@ -131,5 +206,24 @@ class SettingsStore(private val context: Context) {
         val KEY_LAN_URL = stringPreferencesKey("lan_url")
         val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
         val KEY_ACTIVE_PROFILE = stringPreferencesKey("active_profile")
+
+        // Appearance Studio keys
+        val KEY_WALLPAPER_KIND = stringPreferencesKey("appearance_wallpaper_kind")
+        val KEY_WALLPAPER_PRESET = stringPreferencesKey("appearance_wallpaper_preset")
+        val KEY_CUSTOM_WALLPAPER_PATH = stringPreferencesKey("appearance_custom_wallpaper_path")
+        val KEY_WALLPAPER_BLUR = floatPreferencesKey("appearance_wallpaper_blur")
+        val KEY_WALLPAPER_BRIGHTNESS = floatPreferencesKey("appearance_wallpaper_brightness")
+        val KEY_ACCENT_PRESET = stringPreferencesKey("appearance_accent_preset")
+        val KEY_BUBBLE_STYLE = stringPreferencesKey("appearance_bubble_style")
+        val KEY_BUBBLE_OPACITY = floatPreferencesKey("appearance_bubble_opacity")
+        val KEY_BUBBLE_RADIUS = floatPreferencesKey("appearance_bubble_radius")
+        val KEY_ASSISTANT_BUBBLE = booleanPreferencesKey("appearance_assistant_bubble")
+        val KEY_MESSAGE_DENSITY = stringPreferencesKey("appearance_message_density")
+        val KEY_FONT_FAMILY = stringPreferencesKey("appearance_font_family")
+        val KEY_FONT_SCALE = floatPreferencesKey("appearance_font_scale")
+        val KEY_LINE_HEIGHT = floatPreferencesKey("appearance_line_height")
+        val KEY_CODE_THEME = stringPreferencesKey("appearance_code_theme")
+        val KEY_CODE_LINE_NUMBERS = booleanPreferencesKey("appearance_code_line_numbers")
+        val KEY_CODE_WRAP = booleanPreferencesKey("appearance_code_wrap")
     }
 }

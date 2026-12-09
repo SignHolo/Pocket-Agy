@@ -81,7 +81,10 @@ import com.pocketagy.app.ui.chat.composer.EffortLevel
 import com.pocketagy.app.ui.chat.composer.ModelChoice
 import com.pocketagy.app.ui.chat.composer.ModelPickerSheet
 import com.pocketagy.app.ui.chat.composer.PillComposer
+import androidx.compose.ui.graphics.Color
+import com.pocketagy.app.ui.components.WallpaperBackdrop
 import com.pocketagy.app.ui.theme.AcpBadgeAccent
+import com.pocketagy.app.ui.theme.LocalAppearanceConfig
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.StatusWarning
 import kotlinx.coroutines.launch
@@ -196,15 +199,28 @@ fun ChatScreen(
         }
     }
 
-    Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
-        topBar = {
-            TopAppBar(
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground,
-                ),
+    val appearance = LocalAppearanceConfig.current
+    val hasWallpaper = appearance.hasActiveWallpaper
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        WallpaperBackdrop(
+            appearance = appearance,
+            modifier = Modifier.fillMaxSize(),
+        )
+
+        Scaffold(
+            containerColor = if (hasWallpaper) Color.Transparent else MaterialTheme.colorScheme.background,
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            topBar = {
+                TopAppBar(
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = if (hasWallpaper) {
+                            MaterialTheme.colorScheme.background.copy(alpha = 0.56f)
+                        } else {
+                            MaterialTheme.colorScheme.background
+                        },
+                        titleContentColor = MaterialTheme.colorScheme.onBackground,
+                    ),
                 navigationIcon = {
                     IconButton(onClick = onOpenDrawer) {
                         Box(contentAlignment = Alignment.Center) {
@@ -344,7 +360,7 @@ fun ChatScreen(
                     state = listState,
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(appearance.messageDensity.stepSpacingDp.dp),
                 ) {
                     items(
                         items = steps,
@@ -390,6 +406,7 @@ fun ChatScreen(
                 }
             }
         }
+    }
     }
 
     if (showModelPicker) {

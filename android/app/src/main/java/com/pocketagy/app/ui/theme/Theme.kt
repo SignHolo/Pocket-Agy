@@ -8,6 +8,8 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.LocalContext
 
 enum class ThemeMode {
@@ -66,8 +68,10 @@ private val LightColorScheme = lightColorScheme(
 fun PocketAgyTheme(
     themeMode: ThemeMode = ThemeMode.OBSIDIAN,
     dynamicColor: Boolean = false,
+    appearance: AppearanceConfig = AppearanceConfig.Default,
     content: @Composable () -> Unit,
 ) {
+    val normalizedAppearance = remember(appearance) { appearance.normalized() }
     val systemDark = isSystemInDarkTheme()
     val useDark = when (themeMode) {
         ThemeMode.OBSIDIAN, ThemeMode.OLED -> true
@@ -75,7 +79,7 @@ fun PocketAgyTheme(
         ThemeMode.SYSTEM -> systemDark
     }
 
-    val colorScheme = when {
+    val baseScheme = when {
         dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             val context = LocalContext.current
             if (useDark) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
@@ -86,9 +90,31 @@ fun PocketAgyTheme(
         else -> ObsidianColorScheme
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = PocketAgyTypography,
-        content = content,
-    )
+    val colorScheme = remember(baseScheme, normalizedAppearance.accentPreset, useDark) {
+        val accent = normalizedAppearance.accentPreset
+        if (accent == AccentPreset.DEFAULT) {
+            baseScheme
+        } else {
+            baseScheme.copy(
+                primary = if (useDark) accent.darkPrimary else accent.lightPrimary,
+                onPrimary = if (useDark) accent.darkOnPrimary else accent.lightOnPrimary,
+            )
+        }
+    }
+
+    val typography = remember(
+        normalizedAppearance.fontFamily,
+        normalizedAppearance.fontScale,
+        normalizedAppearance.lineHeightMultiplier,
+    ) {
+        buildPocketAgyTypography(normalizedAppearance)
+    }
+
+    CompositionLocalProvider(LocalAppearanceConfig provides normalizedAppearance) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = typography,
+            content = content,
+        )
+    }
 }

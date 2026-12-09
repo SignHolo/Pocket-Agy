@@ -1,14 +1,19 @@
 package com.pocketagy.app.ui.viewmodel
 
+import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocketagy.app.core.media.WallpaperStorage
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.core.network.validateRemoteHttpsUrl
 import com.pocketagy.app.core.storage.AppSettings
 import com.pocketagy.app.core.storage.SettingsStore
 import com.pocketagy.app.data.PocketAgyRepository
+import com.pocketagy.app.ui.theme.AppearanceConfig
 import com.pocketagy.app.ui.theme.ThemeMode
+import com.pocketagy.app.ui.theme.WallpaperKind
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -28,6 +33,9 @@ class SettingsViewModel @Inject constructor(
 
     private val _profileError = MutableStateFlow<String?>(null)
     val profileError: StateFlow<String?> = _profileError.asStateFlow()
+
+    private val _appearanceMessage = MutableStateFlow<String?>(null)
+    val appearanceMessage: StateFlow<String?> = _appearanceMessage.asStateFlow()
 
     val settings: StateFlow<AppSettings> = settingsStore.settings.stateIn(
         scope = viewModelScope,
@@ -57,6 +65,45 @@ class SettingsViewModel @Inject constructor(
         viewModelScope.launch {
             settingsStore.setDynamicColor(enabled)
         }
+    }
+
+    fun updateAppearance(transform: (AppearanceConfig) -> AppearanceConfig) {
+        viewModelScope.launch {
+            val current = settingsStore.settings.first().appearance
+            settingsStore.updateAppearance(transform(current))
+        }
+    }
+
+    fun importCustomWallpaper(context: Context, uri: Uri) {
+        viewModelScope.launch {
+            val result = WallpaperStorage.importFromUri(context.applicationContext, uri)
+            result.fold(
+                onSuccess = { savedPath ->
+                    val current = settingsStore.settings.first().appearance
+                    settingsStore.updateAppearance(
+                        current.copy(
+                            wallpaperKind = WallpaperKind.CUSTOM_PHOTO,
+                            customWallpaperPath = savedPath,
+                        ),
+                    )
+                    _appearanceMessage.value = "Custom wallpaper applied."
+                },
+                onFailure = { err ->
+                    _appearanceMessage.value = err.message ?: "Could not load selected image."
+                },
+            )
+        }
+    }
+
+    fun resetAppearance() {
+        viewModelScope.launch {
+            settingsStore.resetAppearance()
+            _appearanceMessage.value = "Appearance reset to defaults."
+        }
+    }
+
+    fun clearAppearanceMessage() {
+        _appearanceMessage.value = null
     }
 
     fun setBackgroundMonitorEnabled(enabled: Boolean) {

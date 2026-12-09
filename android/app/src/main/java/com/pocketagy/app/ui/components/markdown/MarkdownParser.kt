@@ -1,5 +1,24 @@
 package com.pocketagy.app.ui.components.markdown
 
+enum class CalloutKind(val defaultTitle: String) {
+    NOTE("Note"),
+    TIP("Tip"),
+    IMPORTANT("Important"),
+    WARNING("Warning"),
+    CAUTION("Caution"),
+}
+
+enum class TableAlignment {
+    START,
+    CENTER,
+    END,
+}
+
+data class TaskItem(
+    val checked: Boolean,
+    val text: String,
+)
+
 /**
  * Block-level AST nodes produced by [MarkdownParser.parse].
  */
@@ -7,10 +26,20 @@ sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Paragraph(val text: String) : MdBlock
     data class BulletList(val items: List<String>) : MdBlock
+    data class TaskList(val items: List<TaskItem>) : MdBlock
     data class OrderedList(val start: Int, val items: List<String>) : MdBlock
     data class CodeBlock(val language: String?, val code: String) : MdBlock
     data class Quote(val text: String) : MdBlock
-    data class Table(val header: List<String>, val rows: List<List<String>>) : MdBlock
+    data class Callout(
+        val kind: CalloutKind,
+        val title: String? = null,
+        val body: String,
+    ) : MdBlock
+    data class Table(
+        val header: List<String>,
+        val rows: List<List<String>>,
+        val alignments: List<TableAlignment> = emptyList(),
+    ) : MdBlock
     data object Divider : MdBlock
 }
 
@@ -27,15 +56,21 @@ sealed interface MdInline {
 }
 
 /**
- * Dependency-free, streaming-safe Markdown parser supporting common GFM constructs.
+ * Dependency-free, streaming-safe Markdown parser supporting GFM constructs,
+ * task checklists, table column alignment, and GitHub-style callout admonitions.
  */
 object MarkdownParser {
 
     private val HEADING_REGEX = Regex("""^(#{1,6})\s+(.*)$""")
+    private val TASK_REGEX = Regex("""^\s*[-*+]\s+\[([ xX])\]\s+(.*)$""")
     private val BULLET_REGEX = Regex("""^\s*[-*+]\s+(.*)$""")
     private val ORDERED_REGEX = Regex("""^\s*(\d+)\.\s+(.*)$""")
     private val DIVIDER_REGEX = Regex("""^([-*_])(?:\s*\1){2,}\s*$""")
     private val TABLE_SEP_CELL_REGEX = Regex("""^:?-{1,}:?$""")
+    private val CALLOUT_HEADER_REGEX = Regex(
+        """^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$""",
+        RegexOption.IGNORE_CASE,
+    )
 
     fun parse(source: String): List<MdBlock> {
         if (source.isBlank()) return emptyList()
@@ -100,6 +135,7 @@ object MarkdownParser {
             if (trimmed.contains('|') && index + 1 < lines.size && isTableSeparator(lines[index + 1])) {
                 flushParagraph()
                 val header = parseTableRow(line)
+                val alignments = parseTableAlignments(lines[index + 1])
                 index += 2 // skip header and separator
                 val rows = mutableListOf<List<String>>()
                 while (index < lines.size) {
@@ -110,6 +146,7 @@ object MarkdownParser {
                         rowTrimmed.startsWith("```") ||
                         HEADING_REGEX.matches(rowTrimmed) ||
                         rowTrimmed.startsWith(">") ||
+                        TASK_REGEX.matches(rowLine) ||
                         BULLET_REGEX.matches(rowLine) ||
                         ORDERED_REGEX.matches(rowLine)
                     ) {
@@ -118,7 +155,11 @@ object MarkdownParser {
                     rows += parseTableRow(rowLine)
                     index++
                 }
-                blocks += MdBlock.Table(header = header, rows = rows)
+                blocks += MdBlock.Table(
+                    header = header,
+                    rows = rows,
+                    alignments = alignments,
+                )
                 continue
             }
 
@@ -130,7 +171,7 @@ object MarkdownParser {
                 continue
             }
 
-            // 6. Blockquote (> ...)
+            // 6. Blockquote (> ...) or GitHub Callout (> [!NOTE|TIP|IMPORTANT|WARNING|CAUTION])
             if (trimmed.startsWith(">")) {
                 flushParagraph()
                 val quoteLines = mutableListOf<String>()
@@ -143,16 +184,45 @@ object MarkdownParser {
                     quoteLines += stripped
                     index++
                 }
-                blocks += MdBlock.Quote(quoteLines.joinToString("\n"))
+                val firstLine = quoteLines.firstOrNull()?.trim().orEmpty()
+                val calloutMatch = CALLOUT_HEADER_REGEX.matchEntire(firstLine)
+                if (calloutMatch != null) {
+                    val kind = CalloutKind.valueOf(calloutMatch.groupValues[1].uppercase())
+                    val customTitle = calloutMatch.groupValues[2].trim().takeIf { it.isNotEmpty() }
+                    val body = quoteLines.drop(1).joinToString("\n").trim()
+                    blocks += MdBlock.Callout(
+                        kind = kind,
+                        title = customTitle,
+                        body = body,
+                    )
+                } else {
+                    blocks += MdBlock.Quote(quoteLines.joinToString("\n"))
+                }
                 continue
             }
 
-            // 7. Bullet list (-, *, +)
+            // 7. Task checklist (- [ ] / - [x])
+            val taskMatch = TASK_REGEX.matchEntire(line)
+            if (taskMatch != null) {
+                flushParagraph()
+                val items = mutableListOf<TaskItem>()
+                while (index < lines.size) {
+                    val match = TASK_REGEX.matchEntire(lines[index]) ?: break
+                    val checked = match.groupValues[1].equals("x", ignoreCase = true)
+                    items += TaskItem(checked = checked, text = match.groupValues[2].trim())
+                    index++
+                }
+                blocks += MdBlock.TaskList(items)
+                continue
+            }
+
+            // 8. Bullet list (-, *, +)
             val bulletMatch = BULLET_REGEX.matchEntire(line)
             if (bulletMatch != null) {
                 flushParagraph()
                 val items = mutableListOf<String>()
                 while (index < lines.size) {
+                    if (TASK_REGEX.matches(lines[index])) break
                     val match = BULLET_REGEX.matchEntire(lines[index]) ?: break
                     items += match.groupValues[1].trim()
                     index++
@@ -161,7 +231,7 @@ object MarkdownParser {
                 continue
             }
 
-            // 8. Ordered list (1. ...)
+            // 9. Ordered list (1. ...)
             val orderedMatch = ORDERED_REGEX.matchEntire(line)
             if (orderedMatch != null) {
                 flushParagraph()
@@ -176,7 +246,7 @@ object MarkdownParser {
                 continue
             }
 
-            // 9. Plain paragraph line
+            // 10. Plain paragraph line
             paragraphLines += line.trim()
             index++
         }
@@ -306,6 +376,18 @@ object MarkdownParser {
         val cells = parseTableRow(trimmed)
         return cells.isNotEmpty() && cells.all { cell ->
             cell.isNotEmpty() && TABLE_SEP_CELL_REGEX.matches(cell)
+        }
+    }
+
+    private fun parseTableAlignments(line: String): List<TableAlignment> {
+        return parseTableRow(line).map { cell ->
+            val left = cell.startsWith(':')
+            val right = cell.endsWith(':')
+            when {
+                left && right -> TableAlignment.CENTER
+                right -> TableAlignment.END
+                else -> TableAlignment.START
+            }
         }
     }
 

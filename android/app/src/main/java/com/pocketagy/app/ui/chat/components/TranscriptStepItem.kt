@@ -1,5 +1,6 @@
 package com.pocketagy.app.ui.chat.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -21,11 +22,15 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pocketagy.app.core.model.ToolCallItem
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.ui.components.markdown.MarkdownText
+import com.pocketagy.app.ui.theme.BubbleStyle
+import com.pocketagy.app.ui.theme.LocalAppearanceConfig
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -38,23 +43,85 @@ fun TranscriptStepItem(
     onOpenArtifact: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val appearance = LocalAppearanceConfig.current
+    val density = appearance.messageDensity
+    val radius = appearance.bubbleCornerRadiusDp
+    val opacity = appearance.bubbleOpacity
+
     when (step.role.lowercase()) {
         "user" -> {
+            val scheme = MaterialTheme.colorScheme
+            val effectiveRadius = when (appearance.bubbleStyle) {
+                BubbleStyle.COMPACT -> radius.coerceAtMost(12f)
+                else -> radius
+            }
+            val userShape = when (appearance.bubbleStyle) {
+                BubbleStyle.GLASS, BubbleStyle.ELEVATED -> RoundedCornerShape(
+                    topStart = effectiveRadius.dp,
+                    topEnd = effectiveRadius.dp,
+                    bottomStart = effectiveRadius.dp,
+                    bottomEnd = (effectiveRadius * 0.32f).coerceAtLeast(5f).dp,
+                )
+                BubbleStyle.MINIMAL, BubbleStyle.COMPACT -> RoundedCornerShape(effectiveRadius.dp)
+            }
+
+            val userContainerColor: Color = when (appearance.bubbleStyle) {
+                BubbleStyle.MINIMAL -> scheme.surfaceVariant.copy(alpha = opacity)
+                BubbleStyle.GLASS -> scheme.primary.copy(alpha = 0.22f)
+                    .compositeOver(scheme.surface.copy(alpha = (opacity * 0.78f).coerceIn(0.45f, 0.92f)))
+                BubbleStyle.ELEVATED -> scheme.primary.copy(alpha = opacity.coerceAtLeast(0.84f))
+                BubbleStyle.COMPACT -> scheme.surfaceVariant.copy(alpha = opacity)
+            }
+
+            val userTextColor: Color = when (appearance.bubbleStyle) {
+                BubbleStyle.ELEVATED -> scheme.onPrimary
+                else -> scheme.onSurface
+            }
+
+            val userBorder: BorderStroke? = when (appearance.bubbleStyle) {
+                BubbleStyle.GLASS -> BorderStroke(1.dp, scheme.primary.copy(alpha = 0.45f))
+                BubbleStyle.COMPACT -> BorderStroke(1.dp, scheme.outline)
+                BubbleStyle.MINIMAL -> if (appearance.hasActiveWallpaper) {
+                    BorderStroke(1.dp, scheme.outline.copy(alpha = 0.7f))
+                } else {
+                    null
+                }
+                BubbleStyle.ELEVATED -> null
+            }
+
+            val userShadow = when (appearance.bubbleStyle) {
+                BubbleStyle.ELEVATED -> 3.dp
+                else -> 0.dp
+            }
+
+            val padH = if (appearance.bubbleStyle == BubbleStyle.COMPACT) {
+                (density.bubblePaddingH - 3f).coerceAtLeast(10f)
+            } else {
+                density.bubblePaddingH
+            }
+            val padV = if (appearance.bubbleStyle == BubbleStyle.COMPACT) {
+                (density.bubblePaddingV - 3f).coerceAtLeast(7f)
+            } else {
+                density.bubblePaddingV
+            }
+
             Box(
                 modifier = modifier.fillMaxWidth(),
                 contentAlignment = Alignment.CenterEnd,
             ) {
                 Surface(
-                    shape = RoundedCornerShape(20.dp),
-                    color = MaterialTheme.colorScheme.surfaceVariant,
-                    modifier = Modifier.widthIn(max = 310.dp),
+                    shape = userShape,
+                    color = userContainerColor,
+                    border = userBorder,
+                    shadowElevation = userShadow,
+                    modifier = Modifier.widthIn(max = 316.dp),
                 ) {
                     SelectionContainer {
                         Text(
                             text = step.content.orEmpty(),
                             style = MaterialTheme.typography.bodyLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 11.dp),
+                            color = userTextColor,
+                            modifier = Modifier.padding(horizontal = padH.dp, vertical = padV.dp),
                         )
                     }
                 }
@@ -65,37 +132,92 @@ fun TranscriptStepItem(
             val artifactFileNames = remember(step.toolCalls) {
                 extractArtifactFileNames(step.toolCalls)
             }
+            val scheme = MaterialTheme.colorScheme
+            val innerSpacing = (density.stepSpacingDp * 0.62f).coerceIn(8f, 14f).dp
 
-            Column(
-                modifier = modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                if (!step.thinking.isNullOrBlank()) {
-                    ThoughtAccordion(
-                        thinking = step.thinking,
-                        isStreaming = isStreaming,
-                    )
-                }
+            val assistantContent: @Composable () -> Unit = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(innerSpacing),
+                ) {
+                    if (!step.thinking.isNullOrBlank()) {
+                        ThoughtAccordion(
+                            thinking = step.thinking,
+                            isStreaming = isStreaming,
+                        )
+                    }
 
-                if (step.toolCalls.isNotEmpty()) {
-                    ToolCallPills(toolCalls = step.toolCalls)
-                }
+                    if (step.toolCalls.isNotEmpty()) {
+                        ToolCallPills(toolCalls = step.toolCalls)
+                    }
 
-                artifactFileNames.forEach { fileName ->
-                    key(fileName) {
-                        ArtifactCard(
-                            name = fileName,
-                            subtitle = "Artifact · Markdown",
-                            onClick = { onOpenArtifact(fileName) },
+                    artifactFileNames.forEach { fileName ->
+                        key(fileName) {
+                            ArtifactCard(
+                                name = fileName,
+                                subtitle = "Artifact · Markdown",
+                                onClick = { onOpenArtifact(fileName) },
+                            )
+                        }
+                    }
+
+                    if (!step.content.isNullOrBlank()) {
+                        MarkdownText(
+                            markdown = step.content,
+                            color = if (appearance.assistantBubbleEnabled) {
+                                scheme.onSurface
+                            } else {
+                                scheme.onBackground
+                            },
                         )
                     }
                 }
+            }
 
-                if (!step.content.isNullOrBlank()) {
-                    MarkdownText(
-                        markdown = step.content,
-                        color = MaterialTheme.colorScheme.onBackground,
+            if (appearance.assistantBubbleEnabled) {
+                val effectiveRadius = when (appearance.bubbleStyle) {
+                    BubbleStyle.COMPACT -> radius.coerceAtMost(12f)
+                    else -> radius
+                }
+                val assistantShape = when (appearance.bubbleStyle) {
+                    BubbleStyle.GLASS, BubbleStyle.ELEVATED -> RoundedCornerShape(
+                        topStart = effectiveRadius.dp,
+                        topEnd = effectiveRadius.dp,
+                        bottomStart = (effectiveRadius * 0.32f).coerceAtLeast(5f).dp,
+                        bottomEnd = effectiveRadius.dp,
                     )
+                    BubbleStyle.MINIMAL, BubbleStyle.COMPACT -> RoundedCornerShape(effectiveRadius.dp)
+                }
+
+                val assistantBg = when (appearance.bubbleStyle) {
+                    BubbleStyle.GLASS -> scheme.surface.copy(alpha = (opacity * 0.78f).coerceIn(0.45f, 0.92f))
+                    BubbleStyle.ELEVATED -> scheme.surface.copy(alpha = opacity.coerceAtLeast(0.85f))
+                    BubbleStyle.COMPACT -> scheme.surface.copy(alpha = opacity)
+                    BubbleStyle.MINIMAL -> scheme.surface.copy(alpha = (opacity * 0.85f).coerceIn(0.45f, 0.95f))
+                }
+                val assistantBorder = when (appearance.bubbleStyle) {
+                    BubbleStyle.GLASS -> BorderStroke(1.dp, scheme.onSurface.copy(alpha = 0.14f))
+                    BubbleStyle.ELEVATED -> BorderStroke(1.dp, scheme.outline.copy(alpha = 0.85f))
+                    BubbleStyle.COMPACT -> BorderStroke(1.dp, scheme.outline)
+                    BubbleStyle.MINIMAL -> BorderStroke(1.dp, scheme.outline.copy(alpha = 0.55f))
+                }
+                val padH = if (appearance.bubbleStyle == BubbleStyle.COMPACT) 12.dp else density.bubblePaddingH.dp
+                val padV = if (appearance.bubbleStyle == BubbleStyle.COMPACT) 10.dp else (density.bubblePaddingV + 2f).dp
+
+                Surface(
+                    shape = assistantShape,
+                    color = assistantBg,
+                    border = assistantBorder,
+                    shadowElevation = if (appearance.bubbleStyle == BubbleStyle.ELEVATED) 2.dp else 0.dp,
+                    modifier = modifier.fillMaxWidth(),
+                ) {
+                    Box(modifier = Modifier.padding(horizontal = padH, vertical = padV)) {
+                        assistantContent()
+                    }
+                }
+            } else {
+                Box(modifier = modifier.fillMaxWidth()) {
+                    assistantContent()
                 }
             }
         }

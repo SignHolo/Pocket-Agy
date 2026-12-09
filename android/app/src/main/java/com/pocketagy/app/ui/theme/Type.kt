@@ -2,67 +2,128 @@ package com.pocketagy.app.ui.theme
 
 import androidx.compose.material3.Typography
 import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
+import com.pocketagy.app.R
 
-val PocketAgyTypography = Typography(
-    headlineSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 22.sp,
-        lineHeight = 28.sp,
-        letterSpacing = (-0.2).sp,
-    ),
-    titleMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.SemiBold,
-        fontSize = 16.sp,
-        lineHeight = 22.sp,
-    ),
-    titleSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
-        fontSize = 14.sp,
-        lineHeight = 20.sp,
-    ),
-    bodyLarge = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 15.5.sp,
-        lineHeight = 24.sp,
-    ),
-    bodyMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 14.sp,
-        lineHeight = 21.sp,
-    ),
-    bodySmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Normal,
-        fontSize = 12.5.sp,
-        lineHeight = 18.sp,
-    ),
-    labelMedium = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
-        fontSize = 12.sp,
-        lineHeight = 16.sp,
-        letterSpacing = 0.2.sp,
-    ),
-    labelSmall = TextStyle(
-        fontFamily = FontFamily.SansSerif,
-        fontWeight = FontWeight.Medium,
-        fontSize = 11.sp,
-        lineHeight = 14.sp,
-        letterSpacing = 0.3.sp,
-    ),
+val PlusJakartaSansFamily = FontFamily(
+    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
+    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
+    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
+    Font(R.font.plus_jakarta_sans, FontWeight.Bold),
 )
 
-val CodeTextStyle = TextStyle(
-    fontFamily = FontFamily.Monospace,
-    fontWeight = FontWeight.Normal,
-    fontSize = 13.sp,
-    lineHeight = 20.sp,
+val NewsreaderSerifFamily = FontFamily(
+    Font(R.font.newsreader, FontWeight.Normal),
+    Font(R.font.newsreader, FontWeight.Medium),
+    Font(R.font.newsreader, FontWeight.SemiBold),
+    Font(R.font.newsreader, FontWeight.Bold),
 )
+
+val JetBrainsMonoFamily = FontFamily(
+    Font(R.font.jetbrains_mono, FontWeight.Normal),
+    Font(R.font.jetbrains_mono, FontWeight.Medium),
+    Font(R.font.jetbrains_mono, FontWeight.SemiBold),
+    Font(R.font.jetbrains_mono, FontWeight.Bold),
+)
+
+fun fontFamilyFor(choice: AppFontFamily): FontFamily = when (choice) {
+    AppFontFamily.SYSTEM -> FontFamily.SansSerif
+    AppFontFamily.PLUS_JAKARTA_SANS -> PlusJakartaSansFamily
+    AppFontFamily.NEWSREADER_SERIF -> NewsreaderSerifFamily
+    AppFontFamily.JETBRAINS_MONO -> JetBrainsMonoFamily
+}
+
+fun buildPocketAgyTypography(appearance: AppearanceConfig): Typography {
+    val family = fontFamilyFor(appearance.fontFamily)
+    val scale = appearance.fontScale.coerceIn(AppearanceConfig.MIN_FONT_SCALE, AppearanceConfig.MAX_FONT_SCALE)
+    val chromeScale = (1f + (scale - 1f) * 0.45f).coerceIn(0.92f, 1.15f)
+    val lineMult = appearance.lineHeightMultiplier.coerceIn(
+        AppearanceConfig.MIN_LINE_HEIGHT,
+        AppearanceConfig.MAX_LINE_HEIGHT,
+    )
+
+    val headlineSize = 22f * scale
+    val titleMediumSize = 16f * chromeScale
+    val titleSmallSize = 14f * chromeScale
+    val bodyLargeSize = 15.5f * scale
+    val bodyMediumSize = 14f * scale
+    val bodySmallSize = 12.5f * scale
+    val labelMediumSize = 12f * chromeScale
+    val labelSmallSize = 11f * chromeScale
+
+    return Typography(
+        headlineSmall = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = headlineSize.sp,
+            lineHeight = (headlineSize * (lineMult * 0.88f).coerceAtLeast(1.2f)).sp,
+            letterSpacing = (-0.2).sp,
+        ),
+        titleMedium = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.SemiBold,
+            fontSize = titleMediumSize.sp,
+            lineHeight = (titleMediumSize * 1.35f).sp,
+        ),
+        titleSmall = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Medium,
+            fontSize = titleSmallSize.sp,
+            lineHeight = (titleSmallSize * 1.4f).sp,
+        ),
+        bodyLarge = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Normal,
+            fontSize = bodyLargeSize.sp,
+            lineHeight = (bodyLargeSize * lineMult).sp,
+        ),
+        bodyMedium = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Normal,
+            fontSize = bodyMediumSize.sp,
+            lineHeight = (bodyMediumSize * lineMult).sp,
+        ),
+        bodySmall = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Normal,
+            fontSize = bodySmallSize.sp,
+            lineHeight = (bodySmallSize * (lineMult * 0.96f)).sp,
+        ),
+        labelMedium = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Medium,
+            fontSize = labelMediumSize.sp,
+            lineHeight = (labelMediumSize * 1.35f).sp,
+            letterSpacing = 0.2.sp,
+        ),
+        labelSmall = TextStyle(
+            fontFamily = family,
+            fontWeight = FontWeight.Medium,
+            fontSize = labelSmallSize.sp,
+            lineHeight = (labelSmallSize * 1.3f).sp,
+            letterSpacing = 0.3.sp,
+        ),
+    )
+}
+
+fun codeTextStyleFor(appearance: AppearanceConfig): TextStyle {
+    val scale = appearance.fontScale.coerceIn(AppearanceConfig.MIN_FONT_SCALE, AppearanceConfig.MAX_FONT_SCALE)
+    val lineMult = appearance.lineHeightMultiplier.coerceIn(
+        AppearanceConfig.MIN_LINE_HEIGHT,
+        AppearanceConfig.MAX_LINE_HEIGHT,
+    )
+    val size = 12.8f * scale
+    return TextStyle(
+        fontFamily = JetBrainsMonoFamily,
+        fontWeight = FontWeight.Normal,
+        fontSize = size.sp,
+        lineHeight = (size * (lineMult * 1.04f)).sp,
+    )
+}
+
+val PocketAgyTypography: Typography = buildPocketAgyTypography(AppearanceConfig.Default)
+
+val CodeTextStyle: TextStyle = codeTextStyleFor(AppearanceConfig.Default)

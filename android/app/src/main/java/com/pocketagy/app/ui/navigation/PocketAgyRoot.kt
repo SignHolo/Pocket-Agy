@@ -51,6 +51,7 @@ import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.voice.VoiceDictationController
 import com.pocketagy.app.core.voice.mergeDictatedText
+import com.pocketagy.app.ui.appearance.AppearanceStudioScreen
 import com.pocketagy.app.ui.automations.AutomationsScreen
 import com.pocketagy.app.ui.chat.ChatScreen
 import com.pocketagy.app.ui.chat.acp.AcpElicitationSheet
@@ -78,6 +79,7 @@ private enum class RootScreen {
     CHAT,
     PAIRING,
     SETTINGS,
+    APPEARANCE,
     AUTOMATIONS,
     PLUGINS,
 }
@@ -100,6 +102,7 @@ fun PocketAgyRoot(
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val settingsConnection by settingsViewModel.connection.collectAsStateWithLifecycle()
     val profileError by settingsViewModel.profileError.collectAsStateWithLifecycle()
+    val appearanceMessage by settingsViewModel.appearanceMessage.collectAsStateWithLifecycle()
     val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
 
     val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
@@ -169,6 +172,14 @@ fun PocketAgyRoot(
         }
     }
 
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            settingsViewModel.importCustomWallpaper(context, uri)
+        }
+    }
+
     val documentPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri ->
@@ -228,7 +239,10 @@ fun PocketAgyRoot(
         currentScreen = RootScreen.CHAT
     }
 
-    BackHandler(enabled = currentScreen == RootScreen.PAIRING) {
+    BackHandler(
+        enabled = currentScreen == RootScreen.PAIRING ||
+            currentScreen == RootScreen.APPEARANCE,
+    ) {
         currentScreen = returnScreen
     }
 
@@ -275,6 +289,10 @@ fun PocketAgyRoot(
                 onClearProfileError = settingsViewModel::clearProfileError,
                 onThemeModeChange = settingsViewModel::setThemeMode,
                 onDynamicColorChange = settingsViewModel::setDynamicColor,
+                onOpenAppearanceStudio = {
+                    returnScreen = RootScreen.SETTINGS
+                    currentScreen = RootScreen.APPEARANCE
+                },
                 onBackgroundMonitorChange = { enabled ->
                     if (!enabled) {
                         settingsViewModel.setBackgroundMonitorEnabled(false)
@@ -304,6 +322,26 @@ fun PocketAgyRoot(
                     currentScreen = RootScreen.PAIRING
                 },
                 onBack = { currentScreen = RootScreen.CHAT },
+            )
+        }
+
+        RootScreen.APPEARANCE -> {
+            AppearanceStudioScreen(
+                themeMode = settings.themeMode,
+                dynamicColor = settings.dynamicColor,
+                appearance = settings.appearance,
+                snackbarMessage = appearanceMessage,
+                onThemeModeChange = settingsViewModel::setThemeMode,
+                onDynamicColorChange = settingsViewModel::setDynamicColor,
+                onUpdateAppearance = settingsViewModel::updateAppearance,
+                onPickCustomWallpaper = {
+                    wallpaperPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
+                onResetAppearance = settingsViewModel::resetAppearance,
+                onSnackbarShown = settingsViewModel::clearAppearanceMessage,
+                onBack = { currentScreen = returnScreen },
             )
         }
 
@@ -380,6 +418,11 @@ fun PocketAgyRoot(
                         },
                         onConversationLongPress = { item ->
                             actionSheetItem = item
+                        },
+                        onOpenAppearance = {
+                            scope.launch { drawerState.close() }
+                            returnScreen = RootScreen.CHAT
+                            currentScreen = RootScreen.APPEARANCE
                         },
                         onOpenSettings = {
                             scope.launch { drawerState.close() }

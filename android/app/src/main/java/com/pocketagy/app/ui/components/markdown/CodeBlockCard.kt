@@ -2,14 +2,19 @@ package com.pocketagy.app.ui.components.markdown
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -22,6 +27,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,10 +42,106 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
-import com.pocketagy.app.ui.theme.CodeTextStyle
+import com.pocketagy.app.ui.theme.CodeThemePreset
+import com.pocketagy.app.ui.theme.LocalAppearanceConfig
+import com.pocketagy.app.ui.theme.codeTextStyleFor
 import kotlinx.coroutines.delay
+
+@Immutable
+data class CodePalette(
+    val background: Color,
+    val headerBackground: Color,
+    val border: Color,
+    val baseText: Color,
+    val gutterText: Color,
+    val keyword: Color,
+    val string: Color,
+    val number: Color,
+    val type: Color,
+    val annotation: Color,
+    val comment: Color,
+)
+
+@Composable
+fun codePaletteFor(preset: CodeThemePreset): CodePalette {
+    val scheme = MaterialTheme.colorScheme
+    return when (preset) {
+        CodeThemePreset.ADAPTIVE -> CodePalette(
+            background = scheme.surfaceVariant,
+            headerBackground = scheme.surface,
+            border = scheme.outline,
+            baseText = scheme.onSurface,
+            gutterText = scheme.onSurfaceVariant.copy(alpha = 0.65f),
+            keyword = scheme.primary,
+            string = scheme.secondary,
+            number = Color(0xFFFBBF24),
+            type = Color(0xFF38BDF8),
+            annotation = Color(0xFF34D399),
+            comment = scheme.onSurfaceVariant,
+        )
+
+        CodeThemePreset.TOKYO_NIGHT -> CodePalette(
+            background = Color(0xFF1A1B26),
+            headerBackground = Color(0xFF16161E),
+            border = Color(0xFF292E42),
+            baseText = Color(0xFFC0CAF5),
+            gutterText = Color(0xFF565F89),
+            keyword = Color(0xFFBB9AF7),
+            string = Color(0xFF9ECE6A),
+            number = Color(0xFFFF9E64),
+            type = Color(0xFF2AC3DE),
+            annotation = Color(0xFFE0AF68),
+            comment = Color(0xFF565F89),
+        )
+
+        CodeThemePreset.CATPPUCCIN -> CodePalette(
+            background = Color(0xFF1E1E2E),
+            headerBackground = Color(0xFF181825),
+            border = Color(0xFF313244),
+            baseText = Color(0xFFCDD6F4),
+            gutterText = Color(0xFF6C7086),
+            keyword = Color(0xFFCBA6F7),
+            string = Color(0xFFA6E3A1),
+            number = Color(0xFFFAB387),
+            type = Color(0xFF89DCEB),
+            annotation = Color(0xFFF9E2AF),
+            comment = Color(0xFF6C7086),
+        )
+
+        CodeThemePreset.DRACULA -> CodePalette(
+            background = Color(0xFF282A36),
+            headerBackground = Color(0xFF21222C),
+            border = Color(0xFF44475A),
+            baseText = Color(0xFFF8F8F2),
+            gutterText = Color(0xFF6272A4),
+            keyword = Color(0xFFFF79C6),
+            string = Color(0xFFF1FA8C),
+            number = Color(0xFFBD93F9),
+            type = Color(0xFF8BE9FD),
+            annotation = Color(0xFF50FA7B),
+            comment = Color(0xFF6272A4),
+        )
+
+        CodeThemePreset.GITHUB_LIGHT -> CodePalette(
+            background = Color(0xFFF6F8FA),
+            headerBackground = Color(0xFFEAEEF2),
+            border = Color(0xFFD0D7DE),
+            baseText = Color(0xFF1F2328),
+            gutterText = Color(0xFF6E7781),
+            keyword = Color(0xFFCF222E),
+            string = Color(0xFF0A3069),
+            number = Color(0xFF0550AE),
+            type = Color(0xFF953800),
+            annotation = Color(0xFF8250DF),
+            comment = Color(0xFF6E7781),
+        )
+    }
+}
 
 @Composable
 fun CodeBlockCard(
@@ -47,6 +149,12 @@ fun CodeBlockCard(
     language: String? = null,
     modifier: Modifier = Modifier,
 ) {
+    val appearance = LocalAppearanceConfig.current
+    val palette = codePaletteFor(appearance.codeTheme)
+    val codeStyle = remember(appearance.fontScale, appearance.lineHeightMultiplier) {
+        codeTextStyleFor(appearance)
+    }
+
     val clipboardManager = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     var copied by remember { mutableStateOf(false) }
@@ -58,40 +166,53 @@ fun CodeBlockCard(
         }
     }
 
-    val keywordColor = MaterialTheme.colorScheme.primary
-    val stringColor = MaterialTheme.colorScheme.secondary
-    val commentColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val baseColor = MaterialTheme.colorScheme.onSurface
-
-    val highlightedCode = remember(code, language, keywordColor, stringColor, commentColor, baseColor) {
-        highlightCode(
+    val lines = remember(code) { code.split('\n') }
+    val highlightedLines = remember(code, language, palette) {
+        highlightCodeLines(
             code = code,
             language = language,
-            keywordColor = keywordColor,
-            stringColor = stringColor,
-            commentColor = commentColor,
+            palette = palette,
         )
     }
 
+    val surfaceAlpha = if (appearance.hasActiveWallpaper) {
+        (appearance.bubbleOpacity + 0.08f).coerceAtMost(0.98f)
+    } else {
+        1f
+    }
+    val cardRadius = (appearance.bubbleCornerRadiusDp * 0.68f).coerceIn(8f, 16f).dp
+
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+        shape = RoundedCornerShape(cardRadius),
+        color = palette.background.copy(alpha = surfaceAlpha),
+        border = BorderStroke(1.dp, palette.border),
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
+            // Header bar: language badge + line count + copy button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .background(palette.headerBackground.copy(alpha = surfaceAlpha))
                     .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                Text(
-                    text = language?.takeIf { it.isNotBlank() }?.lowercase() ?: "code",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Text(
+                        text = language?.takeIf { it.isNotBlank() }?.lowercase() ?: "code",
+                        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                        color = palette.baseText.copy(alpha = 0.85f),
+                    )
+                    Text(
+                        text = "${lines.size} ${if (lines.size == 1) "line" else "lines"}",
+                        style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
+                        color = palette.gutterText,
+                    )
+                }
 
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -101,7 +222,7 @@ fun CodeBlockCard(
                         Text(
                             text = "Copied",
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
+                            color = palette.keyword,
                             modifier = Modifier.padding(end = 2.dp),
                         )
                     }
@@ -116,113 +237,244 @@ fun CodeBlockCard(
                         Icon(
                             imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             contentDescription = "Copy code",
-                            tint = if (copied) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
+                            tint = if (copied) palette.keyword else palette.gutterText,
                             modifier = Modifier.size(16.dp),
                         )
                     }
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline)
+            HorizontalDivider(color = palette.border)
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState())
-                    .padding(14.dp),
-            ) {
-                Text(
-                    text = highlightedCode,
-                    style = CodeTextStyle,
-                    color = baseColor,
-                )
+            val showLineNumbers = appearance.showCodeLineNumbers
+            val wrapLines = appearance.wrapCodeLines
+            val gutterDigits = lines.size.toString().length.coerceAtLeast(2)
+            val gutterWidth = (gutterDigits * 9 + 14).dp
+
+            if (wrapLines) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 10.dp),
+                ) {
+                    highlightedLines.forEachIndexed { index, annotatedLine ->
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = if (showLineNumbers) 6.dp else 14.dp),
+                            verticalAlignment = Alignment.Top,
+                        ) {
+                            if (showLineNumbers) {
+                                Text(
+                                    text = "${index + 1}",
+                                    style = codeStyle.copy(
+                                        fontFeatureSettings = "tnum",
+                                        textAlign = TextAlign.End,
+                                    ),
+                                    color = palette.gutterText,
+                                    modifier = Modifier
+                                        .width(gutterWidth)
+                                        .padding(end = 10.dp),
+                                )
+                            }
+                            Text(
+                                text = annotatedLine,
+                                style = codeStyle,
+                                color = palette.baseText,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min),
+                ) {
+                    if (showLineNumbers) {
+                        Column(
+                            modifier = Modifier
+                                .background(palette.headerBackground.copy(alpha = surfaceAlpha * 0.65f))
+                                .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
+                            horizontalAlignment = Alignment.End,
+                        ) {
+                            val lineNumbersText = remember(lines.size) {
+                                (1..lines.size).joinToString("\n")
+                            }
+                            Text(
+                                text = lineNumbersText,
+                                style = codeStyle.copy(
+                                    fontFeatureSettings = "tnum",
+                                    textAlign = TextAlign.End,
+                                ),
+                                color = palette.gutterText,
+                                modifier = Modifier.width((gutterDigits * 9 + 4).dp),
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .fillMaxHeight()
+                                .background(palette.border.copy(alpha = 0.65f)),
+                        )
+                    }
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                    ) {
+                        val combined = remember(code, language, palette) {
+                            highlightCode(code = code, language = language, palette = palette)
+                        }
+                        Text(
+                            text = combined,
+                            style = codeStyle,
+                            color = palette.baseText,
+                            softWrap = false,
+                        )
+                    }
+                }
             }
         }
     }
 }
 
-private fun highlightCode(
+internal fun highlightCodeLines(
     code: String,
     language: String?,
-    keywordColor: Color,
-    stringColor: Color,
-    commentColor: Color,
+    palette: CodePalette,
+): List<AnnotatedString> {
+    val usesHashComment = language?.lowercase() in HASH_COMMENT_LANGS
+    return code.split('\n').map { line ->
+        highlightSinglePass(
+            code = line,
+            usesHashComment = usesHashComment,
+            palette = palette,
+        )
+    }
+}
+
+internal fun highlightCode(
+    code: String,
+    language: String?,
+    palette: CodePalette,
 ): AnnotatedString {
     val usesHashComment = language?.lowercase() in HASH_COMMENT_LANGS
-    return buildAnnotatedString {
-        var i = 0
-        val len = code.length
-        while (i < len) {
-            val ch = code[i]
+    return highlightSinglePass(
+        code = code,
+        usesHashComment = usesHashComment,
+        palette = palette,
+    )
+}
 
-            // Line comment // or #
-            if ((ch == '/' && i + 1 < len && code[i + 1] == '/') || (usesHashComment && ch == '#')) {
-                val end = code.indexOf('\n', i).let { if (it < 0) len else it }
-                withStyle(SpanStyle(color = commentColor)) {
-                    append(code.substring(i, end))
-                }
-                i = end
-                continue
+private fun highlightSinglePass(
+    code: String,
+    usesHashComment: Boolean,
+    palette: CodePalette,
+): AnnotatedString = buildAnnotatedString {
+    var i = 0
+    val len = code.length
+    while (i < len) {
+        val ch = code[i]
+
+        // Line comment // or #
+        if ((ch == '/' && i + 1 < len && code[i + 1] == '/') || (usesHashComment && ch == '#')) {
+            val end = code.indexOf('\n', i).let { if (it < 0) len else it }
+            withStyle(SpanStyle(color = palette.comment, fontStyle = FontStyle.Italic)) {
+                append(code.substring(i, end))
             }
+            i = end
+            continue
+        }
 
-            // Block comment /* ... */
-            if (ch == '/' && i + 1 < len && code[i + 1] == '*') {
-                val close = code.indexOf("*/", i + 2)
-                val end = if (close < 0) len else close + 2
-                withStyle(SpanStyle(color = commentColor)) {
-                    append(code.substring(i, end))
-                }
-                i = end
-                continue
+        // Block comment /* ... */
+        if (ch == '/' && i + 1 < len && code[i + 1] == '*') {
+            val close = code.indexOf("*/", i + 2)
+            val end = if (close < 0) len else close + 2
+            withStyle(SpanStyle(color = palette.comment, fontStyle = FontStyle.Italic)) {
+                append(code.substring(i, end))
             }
+            i = end
+            continue
+        }
 
-            // String literal "..." or '...'
-            if (ch == '"' || ch == '\'') {
-                var j = i + 1
-                while (j < len) {
-                    if (code[j] == '\\' && j + 1 < len) {
-                        j += 2
-                        continue
-                    }
-                    if (code[j] == ch) {
-                        j++
-                        break
-                    }
-                    if (code[j] == '\n') break
+        // Annotation / Decorator (@Composable, @Inject, etc.)
+        if (ch == '@' && i + 1 < len && code[i + 1].isLetter()) {
+            var j = i + 1
+            while (j < len && (code[j].isLetterOrDigit() || code[j] == '_')) {
+                j++
+            }
+            withStyle(SpanStyle(color = palette.annotation)) {
+                append(code.substring(i, j))
+            }
+            i = j
+            continue
+        }
+
+        // String literal "...", '...', `...`
+        if (ch == '"' || ch == '\'' || ch == '`') {
+            var j = i + 1
+            while (j < len) {
+                if (code[j] == '\\' && j + 1 < len) {
+                    j += 2
+                    continue
+                }
+                if (code[j] == ch) {
                     j++
+                    break
                 }
-                withStyle(SpanStyle(color = stringColor)) {
-                    append(code.substring(i, j))
-                }
-                i = j
-                continue
+                if (ch != '`' && code[j] == '\n') break
+                j++
             }
+            withStyle(SpanStyle(color = palette.string)) {
+                append(code.substring(i, j))
+            }
+            i = j
+            continue
+        }
 
-            // Identifier / keyword
-            if (ch.isLetter() || ch == '_') {
-                var j = i + 1
-                while (j < len && (code[j].isLetterOrDigit() || code[j] == '_')) {
-                    j++
-                }
-                val word = code.substring(i, j)
-                if (word in KEYWORDS) {
-                    withStyle(SpanStyle(color = keywordColor)) {
+        // Number literal (int, float, hex)
+        if (ch.isDigit() && (i == 0 || !code[i - 1].isLetterOrDigit() && code[i - 1] != '_')) {
+            var j = i + 1
+            while (j < len && (code[j].isLetterOrDigit() || code[j] == '.' || code[j] == '_')) {
+                j++
+            }
+            withStyle(SpanStyle(color = palette.number)) {
+                append(code.substring(i, j))
+            }
+            i = j
+            continue
+        }
+
+        // Identifier / keyword / PascalCase type
+        if (ch.isLetter() || ch == '_') {
+            var j = i + 1
+            while (j < len && (code[j].isLetterOrDigit() || code[j] == '_')) {
+                j++
+            }
+            val word = code.substring(i, j)
+            when {
+                word in KEYWORDS -> {
+                    withStyle(SpanStyle(color = palette.keyword, fontWeight = FontWeight.Medium)) {
                         append(word)
                     }
-                } else {
-                    append(word)
                 }
-                i = j
-                continue
+                word.length >= 2 && word[0].isUpperCase() && word.any { it.isLowerCase() } -> {
+                    withStyle(SpanStyle(color = palette.type)) {
+                        append(word)
+                    }
+                }
+                else -> append(word)
             }
-
-            append(ch)
-            i++
+            i = j
+            continue
         }
+
+        append(ch)
+        i++
     }
 }
 
@@ -230,8 +482,12 @@ private val HASH_COMMENT_LANGS = setOf("py", "python", "sh", "bash", "zsh", "yam
 
 private val KEYWORDS = setOf(
     "fun", "val", "var", "class", "object", "interface", "sealed", "data", "enum",
-    "return", "if", "else", "when", "for", "while", "import", "package", "private",
-    "public", "internal", "override", "suspend", "const", "typealias", "true", "false",
-    "null", "function", "let", "async", "await", "export", "from", "def", "None",
-    "True", "False", "try", "catch", "throw", "in", "is", "as",
+    "return", "if", "else", "when", "for", "while", "do", "break", "continue",
+    "import", "package", "private", "public", "protected", "internal", "override",
+    "suspend", "inline", "companion", "const", "typealias", "true", "false", "null",
+    "this", "super", "try", "catch", "finally", "throw", "in", "is", "as", "by",
+    "function", "let", "async", "await", "export", "from", "default", "new", "typeof",
+    "def", "lambda", "None", "True", "False", "elif", "with", "yield", "pass",
+    "fn", "mut", "pub", "impl", "struct", "trait", "match", "use", "mod",
+    "SELECT", "FROM", "WHERE", "INSERT", "UPDATE", "DELETE", "JOIN",
 )

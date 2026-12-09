@@ -61,6 +61,7 @@ class MainActivity : ComponentActivity() {
             PocketAgyTheme(
                 themeMode = settings.themeMode,
                 dynamicColor = settings.dynamicColor,
+                appearance = settings.appearance,
             ) {
                 PocketAgyRoot(
                     pendingDeepLink = pendingDeepLink,

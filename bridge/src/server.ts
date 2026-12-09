@@ -32,31 +32,12 @@ import {
   readTranscript,
 } from "./engines/liveAgy2/transcriptReader.js";
 import { AgyCliService } from "./services/agyCliService.js";
-import {
-  AutomationNotFoundError,
-  AutomationProtectedError,
-  listAutomations,
-  setAutomationEnabled,
-} from "./services/automationsService.js";
-import {
-  listCrowdControlRuns,
-  listPlugins,
-} from "./services/pluginsService.js";
 import { loadProjects } from "./services/projectRegistry.js";
 import {
   UploadStore,
   UploadTooLargeError,
   UploadValidationError,
 } from "./services/uploadStore.js";
-import {
-  getProjectDiff,
-  listProjectFiles,
-  readProjectFile,
-  resolveProjectRoot,
-  WorkspaceNotFoundError,
-  WorkspacePathError,
-  type GitExecRunner,
-} from "./services/workspaceService.js";
 import { StreamHub } from "./ws/streamHub.js";
 
 const DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
@@ -128,25 +109,12 @@ const elicitationAnswerBodySchema = z.object({
   answers: z.record(z.unknown()),
 });
 
-const automationToggleBodySchema = z.object({
-  enabled: z.boolean(),
-});
-
-const workspaceFilesQuerySchema = z.object({
-  path: z.string().default(""),
-});
-
-const workspaceFileContentQuerySchema = z.object({
-  path: z.string().min(1),
-});
-
 export interface ServerDeps {
   readonly pairing?: PairingManager | undefined;
   readonly liveEngine?: LiveAgy2Engine | undefined;
   readonly acpEngine?: AcpEngine | undefined;
   readonly uploadStore?: UploadStore | undefined;
   readonly agyCli?: AgyCliService | undefined;
-  readonly gitRunner?: GitExecRunner | undefined;
   readonly pollIntervalMs?: number | undefined;
 }
 
@@ -236,27 +204,9 @@ export async function createServer(
   });
 
   app.setErrorHandler((error, _request, reply) => {
-    if (
-      error instanceof AcpNotFoundError ||
-      error instanceof AutomationNotFoundError ||
-      error instanceof WorkspaceNotFoundError
-    ) {
+    if (error instanceof AcpNotFoundError) {
       return reply.code(404).send({
         error: "NOT_FOUND",
-        message: redact(error.message),
-      });
-    }
-
-    if (error instanceof AutomationProtectedError) {
-      return reply.code(409).send({
-        error: "SELF_SIDECAR_PROTECTED",
-        message: redact(error.message),
-      });
-    }
-
-    if (error instanceof WorkspacePathError) {
-      return reply.code(400).send({
-        error: "INVALID_WORKSPACE_PATH",
         message: redact(error.message),
       });
     }
@@ -484,72 +434,6 @@ export async function createServer(
     authed.get("/api/v1/projects", async () => {
       const projects = await loadProjects(config.projectsDir);
       return { projects };
-    });
-
-    authed.get("/api/v1/projects/:projectId/files", async (request, reply) => {
-      const { projectId } = request.params as { projectId: string };
-      const parsed = workspaceFilesQuerySchema.safeParse(request.query);
-      if (!parsed.success) {
-        return sendValidationError(reply, "INVALID_FILES_QUERY", parsed.error);
-      }
-      const root = await resolveProjectRoot(config.projectsDir, projectId);
-      const entries = await listProjectFiles(root, parsed.data.path);
-      return {
-        projectId,
-        path: parsed.data.path,
-        entries,
-      };
-    });
-
-    authed.get("/api/v1/projects/:projectId/files/content", async (request, reply) => {
-      const { projectId } = request.params as { projectId: string };
-      const parsed = workspaceFileContentQuerySchema.safeParse(request.query);
-      if (!parsed.success) {
-        return sendValidationError(reply, "INVALID_FILE_QUERY", parsed.error);
-      }
-      const root = await resolveProjectRoot(config.projectsDir, projectId);
-      return readProjectFile(root, parsed.data.path);
-    });
-
-    authed.get("/api/v1/projects/:projectId/diff", async (request) => {
-      const { projectId } = request.params as { projectId: string };
-      const root = await resolveProjectRoot(config.projectsDir, projectId);
-      return getProjectDiff(projectId, root, deps.gitRunner);
-    });
-
-    authed.get("/api/v1/automations", async () => {
-      const automations = await listAutomations(
-        config.sidecarsDir,
-        config.globalConfigPath,
-      );
-      return { automations };
-    });
-
-    authed.patch("/api/v1/automations/:automationId", async (request, reply) => {
-      const { automationId } = request.params as { automationId: string };
-      const parsed = automationToggleBodySchema.safeParse(request.body);
-      if (!parsed.success) {
-        return sendValidationError(reply, "INVALID_AUTOMATION_BODY", parsed.error);
-      }
-      return setAutomationEnabled(
-        config.sidecarsDir,
-        config.globalConfigPath,
-        automationId,
-        parsed.data.enabled,
-      );
-    });
-
-    authed.get("/api/v1/plugins", async () => {
-      const plugins = await listPlugins(
-        config.pluginsDir,
-        config.globalConfigPath,
-      );
-      return { plugins };
-    });
-
-    authed.get("/api/v1/plugins/crowd-control/runs", async () => {
-      const runs = await listCrowdControlRuns(config.projectsDir);
-      return { runs };
     });
 
     authed.get("/api/v1/conversations", async (request, reply) => {
