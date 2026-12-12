@@ -12,6 +12,7 @@ import {
 import {
   ConversationCache,
   type ConversationCacheOptions,
+  type ConversationDeltaEvent,
 } from "./conversationCache.js";
 import {
   ConversationServiceClient,
@@ -31,6 +32,7 @@ export {
   LIVE_AGY2_CAPABILITIES,
   type AgentApiRunnerOptions,
   type ConversationCacheOptions,
+  type ConversationDeltaEvent,
   type CreateConversationInput,
   type ExecFileImpl,
   type ListConversationsInput,
@@ -74,6 +76,8 @@ export class LiveAgy2Engine implements EngineAdapter {
   private readonly client: ConversationServiceClient | null;
   private readonly agentApi: AgentApiRunner | null;
   private cache: ConversationCache | null = null;
+  private readonly deltaListeners = new Set<(delta: ConversationDeltaEvent) => void>();
+  private unsubscribeCacheDelta: (() => void) | null = null;
 
   public constructor(
     private readonly config: BridgeConfig,
@@ -94,6 +98,7 @@ export class LiveAgy2Engine implements EngineAdapter {
       this.agentApi =
         deps.agentApi ??
         new AgentApiRunner({
+          overflowDir: config.uploadsDir,
           ...deps.agentApiOptions,
           lsAddress,
           csrfToken,
@@ -113,6 +118,15 @@ export class LiveAgy2Engine implements EngineAdapter {
     );
   }
 
+  public onConversationsDelta(
+    listener: (delta: ConversationDeltaEvent) => void,
+  ): () => void {
+    this.deltaListeners.add(listener);
+    return () => {
+      this.deltaListeners.delete(listener);
+    };
+  }
+
   public async enableCacheAndWarmup(
     options?: Partial<ConversationCacheOptions>,
   ): Promise<void> {
@@ -124,13 +138,23 @@ export class LiveAgy2Engine implements EngineAdapter {
         cacheFilePath: path.join(this.config.dataDir, "conversations-cache.json"),
         ...options,
       });
+      this.unsubscribeCacheDelta = this.cache.onDelta((delta) => {
+        this.emitDelta(delta);
+      });
     }
     await this.cache.loadFromDisk();
     this.cache.startBackgroundSync();
+    void this.agentApi?.warmup();
   }
 
   public stopBackgroundSync(): void {
     this.cache?.stopBackgroundSync();
+    this.unsubscribeCacheDelta?.();
+    this.unsubscribeCacheDelta = null;
+  }
+
+  public async flushCache(): Promise<void> {
+    await this.cache?.flush();
   }
 
   public async listConversations(
@@ -155,7 +179,11 @@ export class LiveAgy2Engine implements EngineAdapter {
   ): Promise<ConversationSummary> {
     const { client } = this.ensureReady();
     const created = await client.createConversation(input);
-    this.cache?.upsert(created);
+    if (this.cache) {
+      this.cache.upsert(created, { localMutation: true });
+    } else {
+      this.emitDelta({ upserted: [created], deletedIds: [] });
+    }
     return created;
   }
 
@@ -165,21 +193,41 @@ export class LiveAgy2Engine implements EngineAdapter {
   ): Promise<ConversationSummary> {
     const { client } = this.ensureReady();
     const updated = await client.updateConversation(conversationId, patch);
-    this.cache?.upsert(updated);
+    if (this.cache) {
+      this.cache.upsert(updated, { localMutation: true });
+    } else {
+      this.emitDelta({ upserted: [updated], deletedIds: [] });
+    }
     return updated;
   }
 
   public async deleteConversation(conversationId: string): Promise<void> {
     const { client } = this.ensureReady();
     await client.deleteConversation(conversationId);
-    this.cache?.remove(conversationId);
+    if (this.cache) {
+      this.cache.remove(conversationId);
+    } else {
+      this.emitDelta({ upserted: [], deletedIds: [conversationId] });
+    }
   }
 
   public async sendMessage(
     input: SendMessageAsUserInput,
   ): Promise<SendMessageResult> {
     const { agentApi } = this.ensureReady();
-    return agentApi.sendMessageAsUser(input);
+    const result = await agentApi.sendMessageAsUser(input);
+    const cached = this.cache?.getCached(input.conversationId);
+    if (cached && cached.runState !== "RUN_STATE_RUNNING") {
+      this.cache?.upsert(
+        {
+          ...cached,
+          runState: "RUN_STATE_RUNNING",
+          updatedAt: new Date().toISOString(),
+        },
+        { localMutation: true },
+      );
+    }
+    return result;
   }
 
   public async getConversationMetadata(
@@ -187,6 +235,16 @@ export class LiveAgy2Engine implements EngineAdapter {
   ): Promise<Record<string, unknown>> {
     const { agentApi } = this.ensureReady();
     return agentApi.getConversationMetadata(conversationId);
+  }
+
+  private emitDelta(delta: ConversationDeltaEvent): void {
+    for (const listener of this.deltaListeners) {
+      try {
+        listener(delta);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
   }
 
   private ensureReady(): {

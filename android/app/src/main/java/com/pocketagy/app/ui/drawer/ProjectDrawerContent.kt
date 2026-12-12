@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,12 +39,14 @@ import androidx.compose.material.icons.rounded.Extension
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
@@ -51,6 +54,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalDrawerSheet
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -62,20 +66,43 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pocketagy.app.core.model.EngineKind
+import com.pocketagy.app.core.network.SocketState
+import com.pocketagy.app.ui.common.HapticCue
 import com.pocketagy.app.ui.common.formatRelativeTime
+import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.theme.AcpBadgeAccent
+import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.StatusWarning
 
-private const val INITIAL_VISIBLE_COUNT = 6
+private const val INITIAL_VISIBLE_COUNT = 5
 private const val SHOW_MORE_STEP = 20
+private const val AUTO_EXPAND_TOP_ACTIVE_PROJECTS = 3
 
+private enum class ProjectSectionTier(val label: String) {
+    PINNED("Pinned Projects"),
+    STARRED("Starred"),
+    RECENT("Recent Projects"),
+    EMPTY("Other Projects"),
+    UNASSIGNED("Unassigned"),
+}
+
+private fun DrawerProjectGroup.sectionTier(): ProjectSectionTier = when {
+    isVirtual -> ProjectSectionTier.UNASSIGNED
+    pinned -> ProjectSectionTier.PINNED
+    starred -> ProjectSectionTier.STARRED
+    conversations.isNotEmpty() -> ProjectSectionTier.RECENT
+    else -> ProjectSectionTier.EMPTY
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProjectDrawerContent(
     hostLabel: String,
@@ -90,62 +117,87 @@ fun ProjectDrawerContent(
     onOpenCrowdControl: () -> Unit,
     onSelectConversation: (DrawerConversationItem) -> Unit,
     onConversationLongPress: (DrawerConversationItem) -> Unit,
+    onProjectLongPress: (DrawerProjectGroup) -> Unit = {},
+    onNewConversationInProject: (String?) -> Unit = { onNewConversation() },
     onOpenAppearance: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenPairing: () -> Unit,
     modifier: Modifier = Modifier,
+    socketState: SocketState = if (isConnected) SocketState.CONNECTED else SocketState.DISCONNECTED,
+    isDrawerOpen: Boolean = true,
+    isRefreshing: Boolean = false,
+    onRefresh: () -> Unit = {},
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }
+    var activeTab by rememberSaveable { mutableStateOf(DrawerViewTab.PROJECTS) }
     val expandedState = remember { mutableStateMapOf<String, Boolean>() }
     val visibleCounts = remember { mutableStateMapOf<String, Int>() }
-    val haptics = LocalHapticFeedback.current
-
-    val infiniteTransition = rememberInfiniteTransition(label = "drawer_running_pulse")
-    val pulseAlpha by infiniteTransition.animateFloat(
-        initialValue = 0.35f,
-        targetValue = 1f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "drawer_running_alpha",
-    )
+    val view = LocalView.current
 
     val trimmedQuery = searchQuery.trim()
+    val isSearching = trimmedQuery.isNotEmpty()
+
     val filteredGroups = remember(groups, trimmedQuery) {
-        groups.mapNotNull { group ->
-            val sorted = group.conversations.sortedByDescending { it.pinned }
-            if (trimmedQuery.isEmpty()) {
-                DrawerProjectGroup(
-                    projectId = group.projectId,
-                    name = group.name,
-                    conversations = sorted,
-                )
-            } else if (group.name.contains(trimmedQuery, ignoreCase = true)) {
-                DrawerProjectGroup(
-                    projectId = group.projectId,
-                    name = group.name,
-                    conversations = sorted,
-                )
-            } else {
-                val matchingConversations = sorted.filter {
-                    it.title.contains(trimmedQuery, ignoreCase = true)
-                }
-                if (matchingConversations.isEmpty()) {
-                    null
+        if (trimmedQuery.isEmpty()) {
+            groups
+        } else {
+            groups.mapNotNull { group ->
+                if (group.name.contains(trimmedQuery, ignoreCase = true)) {
+                    group
                 } else {
-                    DrawerProjectGroup(
-                        projectId = group.projectId,
-                        name = group.name,
-                        conversations = matchingConversations,
-                    )
+                    val matchingConversations = group.conversations.filter {
+                        it.title.contains(trimmedQuery, ignoreCase = true)
+                    }
+                    if (matchingConversations.isEmpty()) {
+                        null
+                    } else {
+                        group.copy(conversations = matchingConversations)
+                    }
                 }
             }
         }
     }
 
+    val recentFeed = remember(filteredGroups) {
+        DrawerOrdering.buildRecentFeed(filteredGroups)
+    }
+
+    val starredGroups = remember(filteredGroups) {
+        filteredGroups.filter { !it.isVirtual && (it.starred || it.pinned) }
+    }
+
+    val starredConversations = remember(recentFeed) {
+        recentFeed.filter { it.starred }
+    }
+
+    val activeProjectIdsForAutoExpand = remember(filteredGroups, activeConversationId) {
+        val result = HashSet<String>()
+        var expandedActiveBudget = if (filteredGroups.size <= 5) Int.MAX_VALUE else AUTO_EXPAND_TOP_ACTIVE_PROJECTS
+        for (group in filteredGroups) {
+            val containsActive = activeConversationId != null &&
+                group.conversations.any { it.id == activeConversationId }
+            when {
+                group.pinned || group.starred || group.runningCount > 0 || containsActive -> {
+                    result += group.projectId
+                }
+                group.conversations.isNotEmpty() && expandedActiveBudget > 0 -> {
+                    result += group.projectId
+                    expandedActiveBudget -= 1
+                }
+            }
+        }
+        result
+    }
+
+    val showSectionHeaders = remember(filteredGroups) {
+        val hasPinnedOrStarred = filteredGroups.any { !it.isVirtual && (it.pinned || it.starred) }
+        val hasEmptyAndActive = filteredGroups.any { !it.isVirtual && it.conversations.isEmpty() } &&
+            filteredGroups.any { !it.isVirtual && it.conversations.isNotEmpty() }
+        hasPinnedOrStarred || hasEmptyAndActive
+    }
+
     ModalDrawerSheet(
-        modifier = modifier.width(312.dp),
+        modifier = modifier.width(316.dp),
         drawerContainerColor = MaterialTheme.colorScheme.surface,
         drawerContentColor = MaterialTheme.colorScheme.onSurface,
     ) {
@@ -184,7 +236,12 @@ fun ProjectDrawerContent(
                                 .size(7.dp)
                                 .clip(CircleShape)
                                 .background(
-                                    if (isConnected) StatusRunning else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    when (socketState) {
+                                        SocketState.CONNECTED -> StatusRunning
+                                        SocketState.CONNECTING -> StatusWarning
+                                        SocketState.AUTH_ERROR -> StatusError
+                                        SocketState.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
                                 ),
                         )
                         Text(
@@ -207,7 +264,10 @@ fun ProjectDrawerContent(
                     .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
                     .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
-                    .clickable(onClick = onNewConversation)
+                    .clickable {
+                        view.performPocketHaptic(HapticCue.TICK)
+                        onNewConversation()
+                    }
                     .padding(horizontal = 14.dp, vertical = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -225,7 +285,7 @@ fun ProjectDrawerContent(
                 )
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
+            Spacer(modifier = Modifier.height(6.dp))
 
             // Primary Sidebar Navigation Rows (matching Antigravity 2.0 sidebar)
             DrawerNavRow(
@@ -252,108 +312,179 @@ fun ProjectDrawerContent(
                 onValueChange = { searchQuery = it },
             )
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(10.dp))
 
-            Text(
-                text = "Projects",
-                style = MaterialTheme.typography.labelMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(horizontal = 4.dp),
+            // Compact View Switcher: Projects (recency + pin/star) · Recent · Starred
+            DrawerViewTabs(
+                activeTab = activeTab,
+                starredCount = starredGroups.size + starredConversations.size,
+                onSelectTab = { tab ->
+                    view.performPocketHaptic(HapticCue.TICK)
+                    activeTab = tab
+                },
             )
 
             Spacer(modifier = Modifier.height(6.dp))
 
-            // Projects -> Conversations Tree
-            LazyColumn(
+            // Projects / Recent / Starred List with native Pull-to-Refresh
+            PullToRefreshBox(
+                isRefreshing = isRefreshing,
+                onRefresh = onRefresh,
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                if (filteredGroups.isEmpty()) {
-                    item(key = "empty_projects", contentType = "empty") {
-                        Text(
-                            text = if (trimmedQuery.isNotEmpty()) {
-                                "No matching chats or projects"
-                            } else {
-                                "No conversations yet"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp),
-                        )
-                    }
-                } else {
-                    filteredGroups.forEach { group ->
-                        val isSearching = trimmedQuery.isNotEmpty()
-                        val isExpanded = if (isSearching) {
-                            true
-                        } else {
-                            expandedState[group.projectId] ?: true
-                        }
-                        val visibleLimit = visibleCounts[group.projectId] ?: INITIAL_VISIBLE_COUNT
-                        val visibleConversations = if (isSearching) {
-                            group.conversations
-                        } else {
-                            group.conversations.take(visibleLimit)
-                        }
-                        val remaining = if (isSearching) {
-                            0
-                        } else {
-                            (group.conversations.size - visibleConversations.size).coerceAtLeast(0)
-                        }
-
-                        item(
-                            key = "project:${group.projectId}",
-                            contentType = "project_header",
-                        ) {
-                            ProjectGroupHeader(
-                                name = group.name,
-                                count = group.conversations.size,
-                                expanded = isExpanded,
-                                onToggle = {
-                                    if (!isSearching) {
-                                        expandedState[group.projectId] = !isExpanded
-                                    }
+                LazyColumn(
+                    modifier = Modifier.fillMaxHeight(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                    when (activeTab) {
+                        DrawerViewTab.PROJECTS -> {
+                            renderProjectsTree(
+                                groups = filteredGroups,
+                                showSectionHeaders = showSectionHeaders && !isSearching,
+                                isSearching = isSearching,
+                                trimmedQuery = trimmedQuery,
+                                activeConversationId = activeConversationId,
+                                activeProjectIdsForAutoExpand = activeProjectIdsForAutoExpand,
+                                expandedState = expandedState,
+                                visibleCounts = visibleCounts,
+                                nowMillis = nowMillis,
+                                isDrawerOpen = isDrawerOpen,
+                                onToggleExpand = { projectId, nextExpanded ->
+                                    view.performPocketHaptic(HapticCue.TICK)
+                                    expandedState[projectId] = nextExpanded
+                                },
+                                onShowMore = { projectId, nextLimit ->
+                                    view.performPocketHaptic(HapticCue.TICK)
+                                    visibleCounts[projectId] = nextLimit
+                                },
+                                onProjectLongPress = { group ->
+                                    view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                    onProjectLongPress(group)
+                                },
+                                onNewConversationInProject = { projectId ->
+                                    view.performPocketHaptic(HapticCue.TICK)
+                                    onNewConversationInProject(projectId)
+                                },
+                                onSelectConversation = onSelectConversation,
+                                onConversationLongPress = { convo ->
+                                    view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                    onConversationLongPress(convo)
                                 },
                             )
                         }
 
-                        if (isExpanded) {
-                            items(
-                                items = visibleConversations,
-                                key = { convo -> "convo:${group.projectId}:${convo.id}" },
-                                contentType = { "conversation" },
-                            ) { convo ->
-                                DrawerConversationRow(
-                                    item = convo,
-                                    isSelected = convo.id == activeConversationId,
-                                    pulseAlpha = pulseAlpha,
-                                    relativeTime = formatRelativeTime(convo.updatedAt, nowMillis),
-                                    onClick = { onSelectConversation(convo) },
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        onConversationLongPress(convo)
-                                    },
-                                )
-                            }
-
-                            if (remaining > 0) {
-                                item(
-                                    key = "more:${group.projectId}",
-                                    contentType = "show_more",
-                                ) {
-                                    Text(
-                                        text = "Show $remaining More",
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(start = 22.dp)
-                                            .clip(RoundedCornerShape(8.dp))
-                                            .clickable {
-                                                visibleCounts[group.projectId] = visibleLimit + SHOW_MORE_STEP
-                                            }
-                                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        DrawerViewTab.RECENT -> {
+                            if (recentFeed.isEmpty()) {
+                                item(key = "empty_recent", contentType = "empty") {
+                                    DrawerEmptyState(
+                                        text = if (isSearching) {
+                                            "No matching recent chats"
+                                        } else {
+                                            "No conversations yet"
+                                        },
                                     )
+                                }
+                            } else {
+                                items(
+                                    items = recentFeed,
+                                    key = { convo -> "recent:${convo.id}" },
+                                    contentType = { "recent_conversation" },
+                                ) { convo ->
+                                    DrawerConversationRow(
+                                        item = convo,
+                                        isSelected = convo.id == activeConversationId,
+                                        animateRunningDot = isDrawerOpen,
+                                        relativeTime = formatRelativeTime(convo.updatedAt, nowMillis),
+                                        indented = false,
+                                        showProjectBadge = true,
+                                        onClick = { onSelectConversation(convo) },
+                                        onLongClick = {
+                                            view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                            onConversationLongPress(convo)
+                                        },
+                                    )
+                                }
+                            }
+                        }
+
+                        DrawerViewTab.STARRED -> {
+                            if (starredGroups.isEmpty() && starredConversations.isEmpty()) {
+                                item(key = "empty_starred", contentType = "empty") {
+                                    DrawerEmptyState(
+                                        text = if (isSearching) {
+                                            "No matching starred items"
+                                        } else {
+                                            "Long-press any project or chat to pin or star it here"
+                                        },
+                                    )
+                                }
+                            } else {
+                                if (starredGroups.isNotEmpty()) {
+                                    item(key = "starred_projects_hdr", contentType = "section_header") {
+                                        DrawerSectionLabel(text = "Pinned & Starred Projects")
+                                    }
+                                    renderProjectsTree(
+                                        groups = starredGroups,
+                                        showSectionHeaders = false,
+                                        isSearching = isSearching,
+                                        trimmedQuery = trimmedQuery,
+                                        activeConversationId = activeConversationId,
+                                        activeProjectIdsForAutoExpand = activeProjectIdsForAutoExpand,
+                                        expandedState = expandedState,
+                                        visibleCounts = visibleCounts,
+                                        nowMillis = nowMillis,
+                                        isDrawerOpen = isDrawerOpen,
+                                        keyPrefix = "starred_",
+                                        onToggleExpand = { projectId, nextExpanded ->
+                                            view.performPocketHaptic(HapticCue.TICK)
+                                            expandedState[projectId] = nextExpanded
+                                        },
+                                        onShowMore = { projectId, nextLimit ->
+                                            view.performPocketHaptic(HapticCue.TICK)
+                                            visibleCounts[projectId] = nextLimit
+                                        },
+                                        onProjectLongPress = { group ->
+                                            view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                            onProjectLongPress(group)
+                                        },
+                                        onNewConversationInProject = { projectId ->
+                                            view.performPocketHaptic(HapticCue.TICK)
+                                            onNewConversationInProject(projectId)
+                                        },
+                                        onSelectConversation = onSelectConversation,
+                                        onConversationLongPress = { convo ->
+                                            view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                            onConversationLongPress(convo)
+                                        },
+                                    )
+                                }
+
+                                if (starredConversations.isNotEmpty()) {
+                                    item(key = "starred_chats_hdr", contentType = "section_header") {
+                                        DrawerSectionLabel(
+                                            text = "Starred Chats",
+                                            topPaddingDp = if (starredGroups.isNotEmpty()) 10 else 2,
+                                        )
+                                    }
+                                    items(
+                                        items = starredConversations,
+                                        key = { convo -> "starred_chat:${convo.id}" },
+                                        contentType = { "recent_conversation" },
+                                    ) { convo ->
+                                        DrawerConversationRow(
+                                            item = convo,
+                                            isSelected = convo.id == activeConversationId,
+                                            animateRunningDot = isDrawerOpen,
+                                            relativeTime = formatRelativeTime(convo.updatedAt, nowMillis),
+                                            indented = false,
+                                            showProjectBadge = true,
+                                            onClick = { onSelectConversation(convo) },
+                                            onLongClick = {
+                                                view.performPocketHaptic(HapticCue.LONG_PRESS)
+                                                onConversationLongPress(convo)
+                                            },
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -418,6 +549,250 @@ fun ProjectDrawerContent(
     }
 }
 
+private fun LazyListScope.renderProjectsTree(
+    groups: List<DrawerProjectGroup>,
+    showSectionHeaders: Boolean,
+    isSearching: Boolean,
+    trimmedQuery: String,
+    activeConversationId: String?,
+    activeProjectIdsForAutoExpand: Set<String>,
+    expandedState: Map<String, Boolean>,
+    visibleCounts: Map<String, Int>,
+    nowMillis: Long,
+    isDrawerOpen: Boolean,
+    keyPrefix: String = "",
+    onToggleExpand: (String, Boolean) -> Unit,
+    onShowMore: (String, Int) -> Unit,
+    onProjectLongPress: (DrawerProjectGroup) -> Unit,
+    onNewConversationInProject: (String?) -> Unit,
+    onSelectConversation: (DrawerConversationItem) -> Unit,
+    onConversationLongPress: (DrawerConversationItem) -> Unit,
+) {
+    if (groups.isEmpty()) {
+        item(key = "${keyPrefix}empty_projects", contentType = "empty") {
+            DrawerEmptyState(
+                text = if (trimmedQuery.isNotEmpty()) {
+                    "No matching chats or projects"
+                } else {
+                    "No conversations yet"
+                },
+            )
+        }
+        return
+    }
+
+    var lastSection: ProjectSectionTier? = null
+
+    groups.forEach { group ->
+        val tier = group.sectionTier()
+        if (showSectionHeaders && tier != lastSection) {
+            val isFirstSection = lastSection == null
+            lastSection = tier
+            item(
+                key = "${keyPrefix}section:${tier.name}",
+                contentType = "section_header",
+            ) {
+                DrawerSectionLabel(
+                    text = tier.label,
+                    topPaddingDp = if (isFirstSection) 2 else 10,
+                )
+            }
+        }
+
+        val isExpanded = if (isSearching) {
+            true
+        } else {
+            expandedState[group.projectId] ?: (group.projectId in activeProjectIdsForAutoExpand)
+        }
+        val visibleLimit = visibleCounts[group.projectId] ?: INITIAL_VISIBLE_COUNT
+        val visibleConversations = if (isSearching) {
+            group.conversations
+        } else {
+            group.conversations.take(visibleLimit)
+        }
+        val remaining = if (isSearching) {
+            0
+        } else {
+            (group.conversations.size - visibleConversations.size).coerceAtLeast(0)
+        }
+        val containsActive = activeConversationId != null &&
+            group.conversations.any { it.id == activeConversationId }
+
+        item(
+            key = "${keyPrefix}project:${group.projectId}",
+            contentType = "project_header",
+        ) {
+            ProjectGroupHeader(
+                group = group,
+                expanded = isExpanded,
+                containsActive = containsActive,
+                animateRunningDot = isDrawerOpen,
+                relativeActivity = formatRelativeTime(group.latestActivityIso, nowMillis),
+                onToggle = {
+                    if (!isSearching) {
+                        onToggleExpand(group.projectId, !isExpanded)
+                    }
+                },
+                onOpenActions = { onProjectLongPress(group) },
+            )
+        }
+
+        if (isExpanded) {
+            if (visibleConversations.isEmpty()) {
+                item(
+                    key = "${keyPrefix}empty_in_project:${group.projectId}",
+                    contentType = "empty_project_action",
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 22.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable {
+                                onNewConversationInProject(if (group.isVirtual) null else group.projectId)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp),
+                        )
+                        Text(
+                            text = "Start a chat in ${group.name}",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            } else {
+                items(
+                    items = visibleConversations,
+                    key = { convo -> "${keyPrefix}convo:${group.projectId}:${convo.id}" },
+                    contentType = { "conversation" },
+                ) { convo ->
+                    DrawerConversationRow(
+                        item = convo,
+                        isSelected = convo.id == activeConversationId,
+                        animateRunningDot = isDrawerOpen,
+                        relativeTime = formatRelativeTime(convo.updatedAt, nowMillis),
+                        indented = true,
+                        showProjectBadge = false,
+                        onClick = { onSelectConversation(convo) },
+                        onLongClick = { onConversationLongPress(convo) },
+                    )
+                }
+
+                if (remaining > 0) {
+                    item(
+                        key = "${keyPrefix}more:${group.projectId}",
+                        contentType = "show_more",
+                    ) {
+                        Text(
+                            text = "Show $remaining more",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 22.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable {
+                                    onShowMore(group.projectId, visibleLimit + SHOW_MORE_STEP)
+                                }
+                                .padding(horizontal = 10.dp, vertical = 7.dp),
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerViewTabs(
+    activeTab: DrawerViewTab,
+    starredCount: Int,
+    onSelectTab: (DrawerViewTab) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.background.copy(alpha = 0.6f))
+            .border(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.65f), RoundedCornerShape(10.dp))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+    ) {
+        DrawerViewTab.entries.forEach { tab ->
+            val selected = tab == activeTab
+            val label = if (tab == DrawerViewTab.STARRED && starredCount > 0) {
+                "${tab.label} ($starredCount)"
+            } else {
+                tab.label
+            }
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.surfaceVariant else MaterialTheme.colorScheme.surface.copy(alpha = 0f),
+                    )
+                    .clickable { onSelectTab(tab) }
+                    .padding(vertical = 6.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = label,
+                    style = MaterialTheme.typography.labelSmall.copy(
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        fontFeatureSettings = "tnum",
+                    ),
+                    color = if (selected) {
+                        MaterialTheme.colorScheme.onSurface
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DrawerSectionLabel(
+    text: String,
+    topPaddingDp: Int = 2,
+) {
+    Text(
+        text = text.uppercase(),
+        style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+        modifier = Modifier.padding(
+            start = 6.dp,
+            end = 6.dp,
+            top = topPaddingDp.dp,
+            bottom = 2.dp,
+        ),
+    )
+}
+
+@Composable
+private fun DrawerEmptyState(text: String) {
+    Text(
+        text = text,
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 16.dp),
+    )
+}
+
 @Composable
 private fun DrawerNavRow(
     icon: ImageVector,
@@ -429,7 +804,7 @@ private fun DrawerNavRow(
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 7.dp),
+            .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
@@ -437,7 +812,7 @@ private fun DrawerNavRow(
             imageVector = icon,
             contentDescription = label,
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(17.dp),
+            modifier = Modifier.size(16.dp),
         )
         Text(
             text = label,
@@ -460,7 +835,7 @@ private fun DrawerSearchField(
             .clip(RoundedCornerShape(10.dp))
             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.7f))
             .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 9.dp),
+            .padding(horizontal = 11.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
@@ -473,7 +848,7 @@ private fun DrawerSearchField(
         Box(modifier = Modifier.weight(1f)) {
             if (value.isEmpty()) {
                 Text(
-                    text = "Search chats & projects...",
+                    text = "Search chats & projects…",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     maxLines = 1,
@@ -505,21 +880,36 @@ private fun DrawerSearchField(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ProjectGroupHeader(
-    name: String,
-    count: Int,
+    group: DrawerProjectGroup,
     expanded: Boolean,
+    containsActive: Boolean,
+    animateRunningDot: Boolean,
+    relativeActivity: String,
     onToggle: () -> Unit,
+    onOpenActions: () -> Unit,
 ) {
+    val emphasize = group.pinned || group.starred || containsActive || group.runningCount > 0
+    val folderTint = when {
+        group.pinned -> MaterialTheme.colorScheme.primary
+        group.starred -> StatusWarning
+        containsActive -> MaterialTheme.colorScheme.onSurface
+        else -> MaterialTheme.colorScheme.onSurfaceVariant
+    }
+
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(8.dp))
-            .clickable(onClick = onToggle)
-            .padding(horizontal = 4.dp, vertical = 7.dp),
+            .combinedClickable(
+                onClick = onToggle,
+                onLongClick = onOpenActions,
+            )
+            .padding(start = 4.dp, end = 2.dp, top = 6.dp, bottom = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
         Icon(
             imageVector = if (expanded) {
@@ -534,22 +924,76 @@ private fun ProjectGroupHeader(
         Icon(
             imageVector = Icons.Rounded.Folder,
             contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = folderTint,
             modifier = Modifier.size(16.dp),
         )
         Text(
-            text = name,
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            text = group.name,
+            style = MaterialTheme.typography.titleSmall.copy(
+                fontWeight = if (emphasize) FontWeight.SemiBold else FontWeight.Medium,
+            ),
+            color = if (emphasize) {
+                MaterialTheme.colorScheme.onSurface
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
-        if (!expanded && count > 0) {
+
+        if (group.runningCount > 0 && !expanded) {
+            DrawerRunningPulseDot(animate = animateRunningDot)
+        }
+        if (group.pinned) {
+            Icon(
+                imageVector = Icons.Rounded.PushPin,
+                contentDescription = "Pinned project",
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(12.dp),
+            )
+        }
+        if (group.starred) {
+            Icon(
+                imageVector = Icons.Rounded.Star,
+                contentDescription = "Starred project",
+                tint = StatusWarning,
+                modifier = Modifier.size(13.dp),
+            )
+        }
+
+        val metaText = when {
+            !expanded && group.conversations.isNotEmpty() -> {
+                if (relativeActivity.isNotEmpty()) {
+                    "${group.conversations.size} · $relativeActivity"
+                } else {
+                    "${group.conversations.size}"
+                }
+            }
+            expanded && relativeActivity.isNotEmpty() -> relativeActivity
+            else -> ""
+        }
+        if (metaText.isNotEmpty()) {
             Text(
-                text = "($count)",
+                text = metaText,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                maxLines = 1,
+            )
+        }
+
+        Box(
+            modifier = Modifier
+                .size(26.dp)
+                .clip(CircleShape)
+                .clickable(onClick = onOpenActions),
+            contentAlignment = Alignment.Center,
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.MoreHoriz,
+                contentDescription = "Project actions for ${group.name}",
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                modifier = Modifier.size(15.dp),
             )
         }
     }
@@ -560,16 +1004,18 @@ private fun ProjectGroupHeader(
 private fun DrawerConversationRow(
     item: DrawerConversationItem,
     isSelected: Boolean,
-    pulseAlpha: Float,
+    animateRunningDot: Boolean,
     relativeTime: String,
+    indented: Boolean,
+    showProjectBadge: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(start = 22.dp)
-            .clip(RoundedCornerShape(8.dp))
+            .padding(start = if (indented) 20.dp else 0.dp)
+            .clip(RoundedCornerShape(9.dp))
             .background(
                 if (isSelected) {
                     MaterialTheme.colorScheme.surfaceVariant
@@ -581,34 +1027,50 @@ private fun DrawerConversationRow(
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(start = if (isSelected) 6.dp else 10.dp, end = 10.dp, top = 7.dp, bottom = 7.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        if (item.isRunning) {
+        if (isSelected) {
             Box(
                 modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(StatusRunning.copy(alpha = pulseAlpha)),
+                    .width(3.dp)
+                    .height(18.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(MaterialTheme.colorScheme.primary),
             )
+        }
+        if (item.isRunning) {
+            DrawerRunningPulseDot(animate = animateRunningDot)
         }
         if (item.pinned) {
             Icon(
                 imageVector = Icons.Rounded.PushPin,
                 contentDescription = "Pinned",
-                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.85f),
                 modifier = Modifier.size(12.dp),
             )
         }
-        Text(
-            text = item.title,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurface,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = item.title,
+                style = MaterialTheme.typography.bodyMedium.copy(
+                    fontWeight = if (isSelected || item.isRunning) FontWeight.Medium else FontWeight.Normal,
+                ),
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (showProjectBadge && !item.projectName.isNullOrBlank()) {
+                Text(
+                    text = item.projectName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.78f),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
         if (item.starred) {
             Icon(
                 imageVector = Icons.Rounded.Star,
@@ -629,11 +1091,37 @@ private fun DrawerConversationRow(
             Text(
                 text = relativeTime,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f),
                 maxLines = 1,
             )
         }
     }
+}
+
+@Composable
+private fun DrawerRunningPulseDot(animate: Boolean) {
+    val modifier = if (animate) {
+        val transition = rememberInfiniteTransition(label = "drawer_running_pulse")
+        val alpha by transition.animateFloat(
+            initialValue = 0.35f,
+            targetValue = 1f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "drawer_running_alpha",
+        )
+        Modifier.graphicsLayer { this.alpha = alpha }
+    } else {
+        Modifier
+    }
+    Box(
+        modifier = Modifier
+            .size(7.dp)
+            .then(modifier)
+            .clip(CircleShape)
+            .background(StatusRunning),
+    )
 }
 
 @Composable
@@ -662,6 +1150,12 @@ private fun QuotaBarRow(
 ) {
     val clamped = fraction?.coerceIn(0f, 1f)
     val valueText = if (clamped != null) "${(clamped * 100).toInt()}%" else "—"
+    val barColor = when {
+        clamped == null -> MaterialTheme.colorScheme.primary
+        clamped <= 0.15f -> StatusError
+        clamped <= 0.30f -> StatusWarning
+        else -> MaterialTheme.colorScheme.primary
+    }
 
     Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
         Row(
@@ -676,7 +1170,7 @@ private fun QuotaBarRow(
             Text(
                 text = valueText,
                 style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
-                color = MaterialTheme.colorScheme.onSurface,
+                color = if (clamped != null && clamped <= 0.15f) StatusError else MaterialTheme.colorScheme.onSurface,
             )
         }
         LinearProgressIndicator(
@@ -685,7 +1179,7 @@ private fun QuotaBarRow(
                 .fillMaxWidth()
                 .height(4.dp)
                 .clip(RoundedCornerShape(999.dp)),
-            color = MaterialTheme.colorScheme.primary,
+            color = barColor,
             trackColor = MaterialTheme.colorScheme.surfaceVariant,
         )
     }

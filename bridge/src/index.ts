@@ -3,8 +3,9 @@ import { createServer } from "./server.js";
 
 async function main(): Promise<void> {
   const config = loadConfig();
-  const { app, pairing, liveEngine } = await createServer(config);
-  await pairing.load();
+  const { app, pairing, projectPrefs, liveEngine, agyCli } = await createServer(config);
+  await Promise.all([pairing.load(), projectPrefs.load()]);
+  agyCli.warmup();
   await liveEngine.enableCacheAndWarmup({
     onLog: (level, msg, meta) => {
       if (level === "warn") {

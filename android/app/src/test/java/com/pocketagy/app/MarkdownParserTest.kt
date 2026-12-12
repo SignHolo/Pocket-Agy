@@ -178,4 +178,38 @@ class MarkdownParserTest {
         assertTrue(inlines.size == 1)
         assertEquals(MdInline.Text("Unclosed **bold and `code and [link"), inlines[0])
     }
+
+    @Test
+    fun joinsSoftWrappedParagraphLinesAndPreservesNestedBulletsAndImages() {
+        val md = """
+            Soft wrapped
+            paragraph line.
+
+            - Top bullet
+              - Nested bullet
+                - Deep bullet
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(md)
+        assertEquals(2, blocks.size)
+        assertEquals(MdBlock.Paragraph("Soft wrapped paragraph line."), blocks[0])
+        assertEquals(
+            MdBlock.BulletList(
+                items = listOf("Top bullet", "Nested bullet", "Deep bullet"),
+                indents = listOf(0, 1, 2),
+            ),
+            blocks[1],
+        )
+
+        val inlines = MarkdownParser.parseInlines("See ![Diagram](https://example.com/a.png) and [`ChatScreen.kt`](file:///C:/repo/ChatScreen.kt)")
+        assertEquals(
+            listOf(
+                MdInline.Text("See "),
+                MdInline.Link("Diagram", "https://example.com/a.png"),
+                MdInline.Text(" and "),
+                MdInline.Link("`ChatScreen.kt`", "file:///C:/repo/ChatScreen.kt"),
+            ),
+            inlines,
+        )
+    }
 }

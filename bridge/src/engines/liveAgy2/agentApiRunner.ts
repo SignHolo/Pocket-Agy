@@ -43,6 +43,7 @@ export interface AgentApiRunnerOptions extends ResolveAgentApiOptions {
   readonly csrfToken?: string | undefined;
   readonly execFileImpl?: ExecFileImpl | undefined;
   readonly timeoutMs?: number | undefined;
+  readonly overflowDir?: string | undefined;
 }
 
 export interface SendMessageAsUserInput {
@@ -168,8 +169,8 @@ export async function resolveAgentApiCommand(
     .filter((entry) => entry.length > 0);
 
   const candidates = [
-    ...pathEntries.map((dir) => path.win32.join(dir, "agentapi.bat")),
     path.win32.join(homeDir, ".gemini", "antigravity", "bin", "agentapi.bat"),
+    ...pathEntries.map((dir) => path.win32.join(dir, "agentapi.bat")),
   ];
 
   const seen = new Set<string>();
@@ -229,7 +230,9 @@ export class AgentApiRunner {
   private readonly lsAddress: string | undefined;
   private readonly csrfToken: string | undefined;
   private readonly timeoutMs: number;
+  private readonly overflowDir: string | undefined;
   private cachedCommand: ResolvedAgentApiCommand | null = null;
+  private resolvingCommand: Promise<ResolvedAgentApiCommand> | null = null;
 
   public constructor(options: AgentApiRunnerOptions = {}) {
     this.execFileImpl = options.execFileImpl ?? defaultExecFile;
@@ -243,6 +246,11 @@ export class AgentApiRunner {
     this.lsAddress = options.lsAddress;
     this.csrfToken = options.csrfToken;
     this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.overflowDir = options.overflowDir;
+  }
+
+  public async warmup(): Promise<void> {
+    await this.getResolvedCommand().catch(() => undefined);
   }
 
   public async sendMessageAsUser(
@@ -270,10 +278,21 @@ export class AgentApiRunner {
       args.push(`--title=${input.title.trim()}`);
     }
 
-    const finalContent = formatMessageWithAttachments(
+    let finalContent = formatMessageWithAttachments(
       input.content,
       input.attachmentPaths,
     );
+    const platform = this.resolveOptions.platform ?? process.platform;
+    if (platform === "win32" && finalContent.length > 24_000 && this.overflowDir) {
+      await fs.mkdir(this.overflowDir, { recursive: true });
+      const overflowPath = path.join(
+        this.overflowDir,
+        `prompt-${Date.now()}-${Math.random().toString(16).slice(2, 10)}.txt`,
+      );
+      await fs.writeFile(overflowPath, finalContent, "utf8");
+      const preview = finalContent.slice(0, 800);
+      finalContent = `${preview}\n\n[Full prompt (${finalContent.length} chars) saved to file — please read it completely:]\n- ${overflowPath}`;
+    }
     args.push(conversationId, finalContent);
 
     const { stdout, stderr } = await this.run("send-message", args);
@@ -320,10 +339,20 @@ export class AgentApiRunner {
   }
 
   private async getResolvedCommand(): Promise<ResolvedAgentApiCommand> {
-    if (!this.cachedCommand) {
-      this.cachedCommand = await resolveAgentApiCommand(this.resolveOptions);
+    if (this.cachedCommand) {
+      return this.cachedCommand;
     }
-    return this.cachedCommand;
+    if (!this.resolvingCommand) {
+      this.resolvingCommand = resolveAgentApiCommand(this.resolveOptions)
+        .then((resolved) => {
+          this.cachedCommand = resolved;
+          return resolved;
+        })
+        .finally(() => {
+          this.resolvingCommand = null;
+        });
+    }
+    return this.resolvingCommand;
   }
 
   private buildExecEnv(): NodeJS.ProcessEnv {

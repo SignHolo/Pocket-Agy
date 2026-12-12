@@ -2,16 +2,25 @@ package com.pocketagy.app.ui.navigation
 
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
@@ -27,6 +36,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberDrawerState
 import androidx.compose.runtime.Composable
@@ -46,7 +56,11 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.voice.VoiceDictationController
@@ -59,6 +73,9 @@ import com.pocketagy.app.ui.chat.acp.AcpPermissionSheet
 import com.pocketagy.app.ui.drawer.ConversationAction
 import com.pocketagy.app.ui.drawer.ConversationActionsSheet
 import com.pocketagy.app.ui.drawer.DrawerConversationItem
+import com.pocketagy.app.ui.drawer.DrawerProjectGroup
+import com.pocketagy.app.ui.drawer.ProjectAction
+import com.pocketagy.app.ui.drawer.ProjectActionsSheet
 import com.pocketagy.app.ui.drawer.ProjectDrawerContent
 import com.pocketagy.app.ui.overview.ArtifactReaderDialog
 import com.pocketagy.app.ui.overview.OverviewBottomSheet
@@ -66,6 +83,7 @@ import com.pocketagy.app.ui.pairing.PairingScreen
 import com.pocketagy.app.ui.plugins.PluginsScreen
 import com.pocketagy.app.ui.plugins.PluginsTab
 import com.pocketagy.app.ui.settings.SettingsScreen
+import com.pocketagy.app.ui.viewmodel.AppUiState
 import com.pocketagy.app.ui.viewmodel.AppViewModel
 import com.pocketagy.app.ui.viewmodel.ChatViewModel
 import com.pocketagy.app.ui.viewmodel.PairingViewModel
@@ -89,6 +107,8 @@ private enum class RootScreen {
 fun PocketAgyRoot(
     pendingDeepLink: Pair<String, String>?,
     onDeepLinkConsumed: () -> Unit,
+    pendingConversationId: String? = null,
+    onConversationDeepLinkConsumed: () -> Unit = {},
     appViewModel: AppViewModel = hiltViewModel(),
     chatViewModel: ChatViewModel = hiltViewModel(),
     pairingViewModel: PairingViewModel = hiltViewModel(),
@@ -96,101 +116,48 @@ fun PocketAgyRoot(
     phase5ViewModel: Phase5ViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val appState by appViewModel.uiState.collectAsStateWithLifecycle()
-    val chatState by chatViewModel.uiState.collectAsStateWithLifecycle()
-    val pairingState by pairingViewModel.uiState.collectAsStateWithLifecycle()
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
-    val settingsConnection by settingsViewModel.connection.collectAsStateWithLifecycle()
-    val profileError by settingsViewModel.profileError.collectAsStateWithLifecycle()
-    val appearanceMessage by settingsViewModel.appearanceMessage.collectAsStateWithLifecycle()
-    val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
-
-    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
-    val scope = rememberCoroutineScope()
 
     var currentScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var returnScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var pluginsInitialTab by rememberSaveable { mutableStateOf(PluginsTab.INSTALLED) }
-    var showOverviewSheet by remember { mutableStateOf(false) }
-    var showDiffDialog by remember { mutableStateOf(false) }
-    var showFilesDialog by remember { mutableStateOf(false) }
-    var showAttachSheet by remember { mutableStateOf(false) }
-    var actionSheetItem by remember { mutableStateOf<DrawerConversationItem?>(null) }
-
-    var isListeningVoice by remember { mutableStateOf(false) }
-    var voicePrefix by remember { mutableStateOf("") }
-
-    val voiceController = remember(context) { VoiceDictationController(context.applicationContext) }
-    DisposableEffect(voiceController) {
-        onDispose { voiceController.destroy() }
-    }
-
-    val startVoiceDictation: () -> Unit = {
-        voicePrefix = chatState.draft.trimEnd()
-        voiceController.startListening(
-            onPartial = { partial ->
-                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, partial))
-            },
-            onFinal = { finalText ->
-                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, finalText))
-            },
-            onError = { message ->
-                chatViewModel.showMessage(message)
-            },
-            onListeningChanged = { listening ->
-                isListeningVoice = listening
-            },
-        )
-    }
-
-    val audioPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            startVoiceDictation()
-        } else {
-            chatViewModel.showMessage("Microphone permission is required for voice dictation.")
-        }
-    }
-
-    val notificationPermissionLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            settingsViewModel.setBackgroundMonitorEnabled(true)
-        } else {
-            settingsViewModel.setBackgroundMonitorEnabled(false)
-            chatViewModel.showMessage("Notification permission is required for Active Agent Monitor.")
-        }
-    }
-
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            chatViewModel.attachFromUri(context, uri)
-        }
-    }
-
-    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickVisualMedia(),
-    ) { uri ->
-        if (uri != null) {
-            settingsViewModel.importCustomWallpaper(context, uri)
-        }
-    }
-
-    val documentPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri != null) {
-            chatViewModel.attachFromUri(context, uri)
-        }
-    }
+    var hasEvaluatedInitialRoute by rememberSaveable { mutableStateOf(false) }
 
     val deviceName = remember { Build.MODEL ?: "Android" }
     val hasAnyRunning = remember(appState.conversationsById) {
         appState.conversationsById.values.any { it.runState == RunState.RUNNING }
+    }
+
+    // Lifecycle foreground sync & battery-safe background WebSocket pause
+    DisposableEffect(lifecycleOwner, settings.backgroundMonitorEnabled, hasAnyRunning) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> {
+                    appViewModel.onAppForegrounded()
+                    chatViewModel.refreshActiveTranscriptIfOpen()
+                }
+                Lifecycle.Event.ON_STOP -> {
+                    val keepSocket = settings.backgroundMonitorEnabled && hasAnyRunning
+                    appViewModel.onAppBackgrounded(keepSocketForMonitor = keepSocket)
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    // Route straight to Pairing on first launch when unpaired (no empty chat flash)
+    LaunchedEffect(appState.isHydrated, appState.isPaired) {
+        if (appState.isHydrated && !hasEvaluatedInitialRoute) {
+            hasEvaluatedInitialRoute = true
+            if (!appState.isPaired && pendingDeepLink == null) {
+                returnScreen = RootScreen.CHAT
+                currentScreen = RootScreen.PAIRING
+            }
+        }
     }
 
     LaunchedEffect(settings.backgroundMonitorEnabled, hasAnyRunning, appState.isPaired) {
@@ -215,11 +182,11 @@ fun PocketAgyRoot(
         }
     }
 
-    LaunchedEffect(pairingState.pairedSuccess) {
-        if (pairingState.pairedSuccess) {
-            pairingViewModel.consumePairedSuccess()
-            appViewModel.refreshAll()
+    LaunchedEffect(pendingConversationId, appState.isPaired) {
+        if (!pendingConversationId.isNullOrBlank() && appState.isPaired) {
             currentScreen = RootScreen.CHAT
+            chatViewModel.openConversation(pendingConversationId)
+            onConversationDeepLinkConsumed()
         }
     }
 
@@ -246,415 +213,836 @@ fun PocketAgyRoot(
         currentScreen = returnScreen
     }
 
-    BackHandler(enabled = currentScreen == RootScreen.CHAT && drawerState.isOpen) {
+    // Keep ChatBranch mounted underneath secondary screens so LazyListState & drawer state stay 100% intact
+    Box(modifier = Modifier.fillMaxSize()) {
+        ChatWorkspaceHost(
+            appState = appState,
+            hasAnyRunning = hasAnyRunning,
+            isForegroundScreen = currentScreen == RootScreen.CHAT,
+            appViewModel = appViewModel,
+            chatViewModel = chatViewModel,
+            phase5ViewModel = phase5ViewModel,
+            onNavigateToAutomations = {
+                phase5ViewModel.loadAutomations()
+                currentScreen = RootScreen.AUTOMATIONS
+            },
+            onNavigateToPlugins = { tab ->
+                pluginsInitialTab = tab
+                phase5ViewModel.loadPluginsAndRuns()
+                currentScreen = RootScreen.PLUGINS
+            },
+            onNavigateToAppearance = {
+                returnScreen = RootScreen.CHAT
+                currentScreen = RootScreen.APPEARANCE
+            },
+            onNavigateToSettings = {
+                currentScreen = RootScreen.SETTINGS
+            },
+            onNavigateToPairing = {
+                returnScreen = RootScreen.CHAT
+                currentScreen = RootScreen.PAIRING
+            },
+        )
+
+        // Secondary screens animate crisply over the preserved Chat canvas
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.PAIRING,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                PairingRoute(
+                    pairingViewModel = pairingViewModel,
+                    appViewModel = appViewModel,
+                    deviceName = deviceName,
+                    canNavigateBack = appState.isPaired || returnScreen != RootScreen.PAIRING,
+                    onPaired = { currentScreen = RootScreen.CHAT },
+                    onBack = { currentScreen = returnScreen },
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.SETTINGS,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                SettingsRoute(
+                    settingsViewModel = settingsViewModel,
+                    appViewModel = appViewModel,
+                    chatViewModel = chatViewModel,
+                    onOpenAppearanceStudio = {
+                        returnScreen = RootScreen.SETTINGS
+                        currentScreen = RootScreen.APPEARANCE
+                    },
+                    onOpenPairing = {
+                        returnScreen = RootScreen.SETTINGS
+                        currentScreen = RootScreen.PAIRING
+                    },
+                    onUnpaired = {
+                        returnScreen = RootScreen.CHAT
+                        currentScreen = RootScreen.PAIRING
+                    },
+                    onBack = { currentScreen = RootScreen.CHAT },
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.APPEARANCE,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                AppearanceRoute(
+                    settingsViewModel = settingsViewModel,
+                    onBack = { currentScreen = returnScreen },
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.AUTOMATIONS,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                AutomationsRoute(
+                    phase5ViewModel = phase5ViewModel,
+                    onBack = { currentScreen = RootScreen.CHAT },
+                )
+            }
+        }
+
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.PLUGINS,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                PluginsRoute(
+                    initialTab = pluginsInitialTab,
+                    phase5ViewModel = phase5ViewModel,
+                    onBack = { currentScreen = RootScreen.CHAT },
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ChatWorkspaceHost(
+    appState: AppUiState,
+    hasAnyRunning: Boolean,
+    isForegroundScreen: Boolean,
+    appViewModel: AppViewModel,
+    chatViewModel: ChatViewModel,
+    phase5ViewModel: Phase5ViewModel,
+    onNavigateToAutomations: () -> Unit,
+    onNavigateToPlugins: (PluginsTab) -> Unit,
+    onNavigateToAppearance: () -> Unit,
+    onNavigateToSettings: () -> Unit,
+    onNavigateToPairing: () -> Unit,
+) {
+    val context = LocalContext.current
+    val chromeState by chatViewModel.chromeState.collectAsStateWithLifecycle()
+    val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
+    val scope = rememberCoroutineScope()
+
+    var showOverviewSheet by remember { mutableStateOf(false) }
+    var showDiffDialog by remember { mutableStateOf(false) }
+    var initialDiffFilePath by remember { mutableStateOf<String?>(null) }
+    var showFilesDialog by remember { mutableStateOf(false) }
+    var showAttachSheet by remember { mutableStateOf(false) }
+    var actionSheetItem by remember { mutableStateOf<DrawerConversationItem?>(null) }
+    var projectActionSheetGroup by remember { mutableStateOf<DrawerProjectGroup?>(null) }
+
+    // Always-mounted ActivityResult launchers survive picker dismissal & config changes
+    val photoPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.attachFromUri(context, uri)
+        }
+    }
+
+    val documentPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri ->
+        if (uri != null) {
+            chatViewModel.attachFromUri(context, uri)
+        }
+    }
+
+    // Quietly refresh sidebar whenever the user opens the drawer
+    LaunchedEffect(drawerState.isOpen) {
+        if (drawerState.isOpen) {
+            appViewModel.refreshConversationsIfStale()
+        }
+    }
+
+    BackHandler(enabled = isForegroundScreen && drawerState.isOpen) {
         scope.launch { drawerState.close() }
     }
 
-    when (currentScreen) {
-        RootScreen.PAIRING -> {
-            PairingScreen(
-                hostUrl = pairingState.hostUrl,
-                pin = pairingState.pin,
-                health = pairingState.health,
-                isCheckingHealth = pairingState.isCheckingHealth,
-                isPairing = pairingState.isPairing,
-                errorMessage = pairingState.errorMessage,
-                canNavigateBack = appState.isPaired || returnScreen != RootScreen.PAIRING,
-                onHostUrlChange = pairingViewModel::updateHostUrl,
-                onPinChange = pairingViewModel::updatePin,
-                onTestConnection = pairingViewModel::testConnection,
-                onPairSubmitted = { pairingViewModel.pair(deviceName) },
-                onBack = { currentScreen = returnScreen },
-            )
-        }
+    val activeConversation = chromeState.activeConversationId?.let { id ->
+        appState.conversationsById[id]
+    }
+    val activeProjectId = activeConversation?.projectId ?: appState.selectedProjectId
+    val activeProject = remember(appState.projects, activeProjectId) {
+        appState.projects.firstOrNull { it.id == activeProjectId }
+    }
+    val activeProjectName = activeProject?.name ?: "All Workspaces"
 
-        RootScreen.SETTINGS -> {
-            SettingsScreen(
-                themeMode = settings.themeMode,
-                dynamicColor = settings.dynamicColor,
-                backgroundMonitorEnabled = settings.backgroundMonitorEnabled,
-                hostUrl = settingsConnection.baseUrl,
-                hostName = settingsConnection.hostName,
-                isPaired = settingsConnection.isPaired,
-                activeProfile = settings.activeProfile,
-                lanUrl = settings.lanUrl,
-                remoteUrl = settings.remoteUrl,
-                profileError = profileError,
-                onSelectProfile = { profile ->
-                    settingsViewModel.selectConnectionProfile(profile) {
-                        appViewModel.refreshAll()
-                    }
-                },
-                onSaveRemoteUrl = settingsViewModel::saveRemoteUrl,
-                onClearProfileError = settingsViewModel::clearProfileError,
-                onThemeModeChange = settingsViewModel::setThemeMode,
-                onDynamicColorChange = settingsViewModel::setDynamicColor,
-                onOpenAppearanceStudio = {
-                    returnScreen = RootScreen.SETTINGS
-                    currentScreen = RootScreen.APPEARANCE
-                },
-                onBackgroundMonitorChange = { enabled ->
-                    if (!enabled) {
-                        settingsViewModel.setBackgroundMonitorEnabled(false)
-                        AgentMonitorService.stop(context)
-                    } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-                        val granted = ContextCompat.checkSelfPermission(
-                            context,
-                            Manifest.permission.POST_NOTIFICATIONS,
-                        ) == PackageManager.PERMISSION_GRANTED
-                        if (granted) {
-                            settingsViewModel.setBackgroundMonitorEnabled(true)
-                        } else {
-                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
-                        }
-                    } else {
-                        settingsViewModel.setBackgroundMonitorEnabled(true)
-                    }
-                },
-                onOpenPairing = {
-                    returnScreen = RootScreen.SETTINGS
-                    currentScreen = RootScreen.PAIRING
-                },
-                onUnpair = {
-                    AgentMonitorService.stop(context)
-                    settingsViewModel.unpair()
-                    returnScreen = RootScreen.CHAT
-                    currentScreen = RootScreen.PAIRING
-                },
-                onBack = { currentScreen = RootScreen.CHAT },
-            )
-        }
-
-        RootScreen.APPEARANCE -> {
-            AppearanceStudioScreen(
-                themeMode = settings.themeMode,
-                dynamicColor = settings.dynamicColor,
-                appearance = settings.appearance,
-                snackbarMessage = appearanceMessage,
-                onThemeModeChange = settingsViewModel::setThemeMode,
-                onDynamicColorChange = settingsViewModel::setDynamicColor,
-                onUpdateAppearance = settingsViewModel::updateAppearance,
-                onPickCustomWallpaper = {
-                    wallpaperPickerLauncher.launch(
-                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                    )
-                },
-                onResetAppearance = settingsViewModel::resetAppearance,
-                onSnackbarShown = settingsViewModel::clearAppearanceMessage,
-                onBack = { currentScreen = returnScreen },
-            )
-        }
-
-        RootScreen.AUTOMATIONS -> {
-            AutomationsScreen(
-                automations = phase5State.automations,
-                isLoading = phase5State.isLoadingAutomations,
-                togglingId = phase5State.togglingAutomationId,
-                errorMessage = phase5State.automationsError,
-                onRefresh = phase5ViewModel::loadAutomations,
-                onToggle = phase5ViewModel::toggleAutomation,
-                onBack = { currentScreen = RootScreen.CHAT },
-            )
-        }
-
-        RootScreen.PLUGINS -> {
-            PluginsScreen(
-                initialTab = pluginsInitialTab,
-                plugins = phase5State.plugins,
-                crowdControlRuns = phase5State.crowdControlRuns,
-                isLoading = phase5State.isLoadingPlugins,
-                errorMessage = phase5State.pluginsError,
-                onRefresh = phase5ViewModel::loadPluginsAndRuns,
-                onBack = { currentScreen = RootScreen.CHAT },
-            )
-        }
-
-        RootScreen.CHAT -> {
-            val activeConversation = chatState.activeConversationId?.let { id ->
-                appState.conversationsById[id]
-            }
-            val activeProjectId = activeConversation?.projectId ?: appState.selectedProjectId
-            val activeProjectName = remember(appState.projects, activeProjectId) {
-                appState.projects.firstOrNull { it.id == activeProjectId }?.name ?: "All Workspaces"
-            }
-            val nowMillis = remember(drawerState.isOpen, appState.projectGroups) {
-                System.currentTimeMillis()
-            }
-
-            ModalNavigationDrawer(
-                drawerState = drawerState,
-                drawerContent = {
-                    ProjectDrawerContent(
-                        hostLabel = appState.hostLabel,
-                        isConnected = appState.isConnected,
-                        groups = appState.projectGroups,
-                        activeConversationId = chatState.activeConversationId,
-                        quota = appState.quota,
-                        nowMillis = nowMillis,
-                        onNewConversation = {
-                            chatViewModel.startNewConversation()
-                            scope.launch { drawerState.close() }
-                        },
-                        onOpenAutomations = {
-                            scope.launch { drawerState.close() }
-                            phase5ViewModel.loadAutomations()
-                            currentScreen = RootScreen.AUTOMATIONS
-                        },
-                        onOpenPlugins = {
-                            scope.launch { drawerState.close() }
-                            pluginsInitialTab = PluginsTab.INSTALLED
-                            phase5ViewModel.loadPluginsAndRuns()
-                            currentScreen = RootScreen.PLUGINS
-                        },
-                        onOpenCrowdControl = {
-                            scope.launch { drawerState.close() }
-                            pluginsInitialTab = PluginsTab.CROWD_CONTROL
-                            phase5ViewModel.loadPluginsAndRuns()
-                            currentScreen = RootScreen.PLUGINS
-                        },
-                        onSelectConversation = { item ->
-                            chatViewModel.openConversation(item.id)
-                            scope.launch { drawerState.close() }
-                        },
-                        onConversationLongPress = { item ->
-                            actionSheetItem = item
-                        },
-                        onOpenAppearance = {
-                            scope.launch { drawerState.close() }
-                            returnScreen = RootScreen.CHAT
-                            currentScreen = RootScreen.APPEARANCE
-                        },
-                        onOpenSettings = {
-                            scope.launch { drawerState.close() }
-                            currentScreen = RootScreen.SETTINGS
-                        },
-                        onOpenPairing = {
-                            scope.launch { drawerState.close() }
-                            returnScreen = RootScreen.CHAT
-                            currentScreen = RootScreen.PAIRING
-                        },
-                    )
-                },
-            ) {
-                ChatScreen(
-                    activeConversation = activeConversation,
-                    projects = appState.projects,
-                    selectedProjectId = appState.selectedProjectId,
-                    selectedEngine = chatState.selectedEngine,
-                    hostLabel = appState.hostLabel,
-                    hasAnyRunning = hasAnyRunning,
-                    awaitingDesktopInput = chatState.awaitingDesktopInput,
-                    steps = chatState.steps,
-                    draft = chatState.draft,
-                    attachments = chatState.attachments,
-                    isListeningVoice = isListeningVoice,
-                    isSending = chatState.isSending,
-                    artifactCount = chatState.overview?.artifacts?.size ?: 0,
-                    models = appState.models,
-                    selectedModelId = appState.selectedModelId,
-                    selectedEffort = appState.selectedEffort,
-                    snackbarMessage = chatState.snackbarMessage,
-                    onDraftChange = chatViewModel::updateDraft,
-                    onRemoveAttachment = chatViewModel::removeAttachment,
-                    onSelectProject = appViewModel::selectProject,
-                    onEngineToggle = chatViewModel::setEngine,
-                    onSelectModel = appViewModel::selectModel,
-                    onSelectEffort = appViewModel::selectEffort,
-                    onOpenDrawer = { scope.launch { drawerState.open() } },
-                    onOpenOverview = {
-                        showOverviewSheet = true
-                        chatViewModel.refreshOverview()
-                    },
-                    onNewConversation = chatViewModel::startNewConversation,
-                    onSendPrompt = {
-                        if (isListeningVoice) {
-                            voiceController.stopListening()
-                            isListeningVoice = false
-                        }
-                        chatViewModel.sendPrompt(
-                            projectId = appState.selectedProjectId,
-                            modelId = appState.selectedModelId,
-                            effort = appState.selectedEffort,
-                        )
-                    },
-                    onCancelTurn = chatViewModel::cancelTurn,
-                    onAttachStub = { showAttachSheet = true },
-                    onMicStub = {
-                        if (isListeningVoice) {
-                            voiceController.stopListening()
-                            isListeningVoice = false
-                        } else {
-                            val granted = ContextCompat.checkSelfPermission(
-                                context,
-                                Manifest.permission.RECORD_AUDIO,
-                            ) == PackageManager.PERMISSION_GRANTED
-                            if (granted) {
-                                startVoiceDictation()
-                            } else {
-                                audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                            }
-                        }
-                    },
-                    onOpenArtifact = chatViewModel::openArtifact,
-                    onSnackbarShown = chatViewModel::clearSnackbar,
+    val openFileCitation: (String) -> Unit = { rawUri ->
+        val decodedPath = extractDecodedFilePath(rawUri)
+        if (decodedPath != null) {
+            val normalized = decodedPath.replace('\\', '/')
+            if (normalized.contains("/brain/", ignoreCase = true) || normalized.startsWith("brain/", ignoreCase = true)) {
+                val artifactName = normalized.substringAfterLast('/')
+                if (artifactName.isNotBlank()) {
+                    chatViewModel.openArtifact(artifactName)
+                }
+            } else {
+                val resolved = resolveProjectAndRelativePath(
+                    absoluteOrRelativePath = normalized,
+                    activeProject = activeProject,
+                    allProjects = appState.projects,
                 )
-
-                if (showAttachSheet) {
-                    ModalBottomSheet(
-                        onDismissRequest = { showAttachSheet = false },
-                        containerColor = MaterialTheme.colorScheme.surface,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
-                    ) {
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(horizontal = 20.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
-                        ) {
-                            Text(
-                                text = "Attach to Prompt",
-                                style = MaterialTheme.typography.titleMedium,
-                                modifier = Modifier.padding(bottom = 6.dp),
-                            )
-                            AttachmentSourceRow(
-                                icon = Icons.Rounded.Image,
-                                title = "Photo or Image",
-                                subtitle = "Pick from your gallery (up to 25 MB)",
-                                onClick = {
-                                    showAttachSheet = false
-                                    photoPickerLauncher.launch(
-                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
-                                    )
-                                },
-                            )
-                            AttachmentSourceRow(
-                                icon = Icons.Rounded.Description,
-                                title = "Document or File",
-                                subtitle = "Attach code, logs, PDFs, or text files",
-                                onClick = {
-                                    showAttachSheet = false
-                                    documentPickerLauncher.launch(arrayOf("*/*"))
-                                },
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                        }
-                    }
-                }
-
-                actionSheetItem?.let { item ->
-                    ConversationActionsSheet(
-                        item = item,
-                        onDismiss = { actionSheetItem = null },
-                        onAction = { action, renameTitle ->
-                            appViewModel.performConversationAction(item, action, renameTitle)
-                            if ((action == ConversationAction.DELETE || action == ConversationAction.ARCHIVE) &&
-                                item.id == chatState.activeConversationId
-                            ) {
-                                chatViewModel.startNewConversation()
-                            }
-                        },
-                    )
-                }
-
-                if (showOverviewSheet) {
-                    OverviewBottomSheet(
-                        engine = activeConversation?.engine ?: chatState.selectedEngine,
-                        projectName = activeProjectName,
-                        hasProject = !activeProjectId.isNullOrBlank(),
-                        overview = chatState.overview,
-                        isLoading = chatState.isLoadingOverview,
-                        onRefresh = chatViewModel::refreshOverview,
-                        onOpenDiff = {
-                            val pid = activeProjectId ?: return@OverviewBottomSheet
-                            showOverviewSheet = false
-                            showDiffDialog = true
-                            phase5ViewModel.loadProjectDiff(pid)
-                        },
-                        onOpenFiles = {
-                            val pid = activeProjectId ?: return@OverviewBottomSheet
-                            showOverviewSheet = false
-                            showFilesDialog = true
-                            phase5ViewModel.loadProjectFiles(pid, "")
-                        },
-                        onOpenArtifact = { path ->
-                            showOverviewSheet = false
-                            chatViewModel.openArtifact(path)
-                        },
-                        onDismiss = { showOverviewSheet = false },
-                    )
-                }
-
-                if (showDiffDialog && !activeProjectId.isNullOrBlank()) {
-                    ProjectDiffDialog(
-                        projectName = activeProjectName,
-                        diff = phase5State.diffResponse,
-                        isLoading = phase5State.isLoadingDiff,
-                        error = phase5State.diffError,
-                        onRefresh = { phase5ViewModel.loadProjectDiff(activeProjectId) },
-                        onDismiss = {
-                            showDiffDialog = false
-                            phase5ViewModel.clearDiffState()
-                        },
-                    )
-                }
-
-                if (showFilesDialog && !activeProjectId.isNullOrBlank()) {
-                    ProjectFilesDialog(
-                        projectName = activeProjectName,
-                        currentPath = phase5State.filesPath,
-                        entries = phase5State.fileEntries,
-                        isLoadingList = phase5State.isLoadingFiles,
-                        listError = phase5State.filesError,
-                        openedFile = phase5State.openedFile,
-                        isLoadingFile = phase5State.isLoadingFileContent,
-                        fileError = phase5State.fileContentError,
-                        onNavigateDir = { dirPath ->
-                            phase5ViewModel.loadProjectFiles(activeProjectId, dirPath)
-                        },
-                        onOpenFile = { filePath ->
-                            phase5ViewModel.openProjectFile(activeProjectId, filePath)
-                        },
-                        onCloseFile = phase5ViewModel::closeProjectFile,
-                        onRefresh = {
-                            phase5ViewModel.loadProjectFiles(activeProjectId, phase5State.filesPath)
-                        },
-                        onDismiss = {
-                            showFilesDialog = false
-                            phase5ViewModel.clearFilesState()
-                        },
-                    )
-                }
-
-                chatState.openedArtifact?.let { artifact ->
-                    ArtifactReaderDialog(
-                        name = artifact.name,
-                        mimeType = artifact.mimeType,
-                        textContent = artifact.textContent,
-                        isLoading = artifact.isLoading,
-                        error = artifact.error,
-                        onDismiss = chatViewModel::closeArtifact,
-                    )
-                }
-
-                chatState.pendingPermission?.let { permissionReq ->
-                    AcpPermissionSheet(
-                        request = permissionReq,
-                        isSubmitting = chatState.isSubmittingInteractive,
-                        onDecision = chatViewModel::respondToPermission,
-                    )
-                }
-
-                chatState.pendingElicitation?.let { elicitReq ->
-                    AcpElicitationSheet(
-                        request = elicitReq,
-                        isSubmitting = chatState.isSubmittingInteractive,
-                        onSubmit = chatViewModel::respondToElicitation,
-                    )
+                if (resolved != null) {
+                    showFilesDialog = true
+                    phase5ViewModel.openProjectFile(resolved.first, resolved.second)
+                } else {
+                    chatViewModel.showMessage("Cannot open file outside the current workspace.")
                 }
             }
         }
     }
+
+    val nowMillis = remember(drawerState.isOpen, appState.projectGroups) {
+        System.currentTimeMillis()
+    }
+
+    ModalNavigationDrawer(
+        drawerState = drawerState,
+        gesturesEnabled = isForegroundScreen,
+        drawerContent = {
+            ProjectDrawerContent(
+                hostLabel = appState.hostLabel,
+                isConnected = appState.isConnected,
+                socketState = appState.socketState,
+                isDrawerOpen = drawerState.isOpen,
+                isRefreshing = appState.isRefreshing,
+                onRefresh = { appViewModel.refreshAll(force = true) },
+                groups = appState.projectGroups,
+                activeConversationId = chromeState.activeConversationId,
+                quota = appState.quota,
+                nowMillis = nowMillis,
+                onNewConversation = {
+                    chatViewModel.startNewConversation()
+                    scope.launch { drawerState.close() }
+                },
+                onOpenAutomations = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToAutomations()
+                },
+                onOpenPlugins = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToPlugins(PluginsTab.INSTALLED)
+                },
+                onOpenCrowdControl = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToPlugins(PluginsTab.CROWD_CONTROL)
+                },
+                onSelectConversation = { item ->
+                    chatViewModel.openConversation(item.id)
+                    scope.launch { drawerState.close() }
+                },
+                onConversationLongPress = { item ->
+                    actionSheetItem = item
+                },
+                onProjectLongPress = { group ->
+                    projectActionSheetGroup = group
+                },
+                onNewConversationInProject = { projectId ->
+                    appViewModel.selectProject(projectId)
+                    chatViewModel.startNewConversation()
+                    scope.launch { drawerState.close() }
+                },
+                onOpenAppearance = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToAppearance()
+                },
+                onOpenSettings = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToSettings()
+                },
+                onOpenPairing = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToPairing()
+                },
+            )
+        },
+    ) {
+        ChatContentSlot(
+            appState = appState,
+            activeConversation = activeConversation,
+            hasAnyRunning = hasAnyRunning,
+            chatViewModel = chatViewModel,
+            appViewModel = appViewModel,
+            onOpenDrawer = { scope.launch { drawerState.open() } },
+            onOpenOverview = {
+                showOverviewSheet = true
+                chatViewModel.refreshOverview()
+            },
+            onShowAttachSheet = { showAttachSheet = true },
+            onOpenFileLink = openFileCitation,
+        )
+
+        if (showAttachSheet) {
+            AttachFileModalSheet(
+                onPickImage = {
+                    showAttachSheet = false
+                    photoPickerLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+                    )
+                },
+                onPickDocument = {
+                    showAttachSheet = false
+                    documentPickerLauncher.launch(arrayOf("*/*"))
+                },
+                onDismiss = { showAttachSheet = false },
+            )
+        }
+
+        actionSheetItem?.let { item ->
+            ConversationActionsSheet(
+                item = item,
+                onDismiss = { actionSheetItem = null },
+                onAction = { action, renameTitle ->
+                    appViewModel.performConversationAction(item, action, renameTitle)
+                    if ((action == ConversationAction.DELETE || action == ConversationAction.ARCHIVE) &&
+                        item.id == chromeState.activeConversationId
+                    ) {
+                        chatViewModel.startNewConversation()
+                    }
+                },
+            )
+        }
+
+        projectActionSheetGroup?.let { group ->
+            ProjectActionsSheet(
+                group = group,
+                nowMillis = nowMillis,
+                onDismiss = { projectActionSheetGroup = null },
+                onAction = { action ->
+                    appViewModel.performProjectAction(group, action)
+                    if (action == ProjectAction.NEW_CHAT) {
+                        chatViewModel.startNewConversation()
+                        scope.launch { drawerState.close() }
+                    }
+                },
+            )
+        }
+
+        ChatOverlaysHost(
+            activeEngine = activeConversation?.engine ?: chromeState.selectedEngine,
+            activeProjectId = activeProjectId,
+            activeProjectName = activeProjectName,
+            showOverviewSheet = showOverviewSheet,
+            showDiffDialog = showDiffDialog,
+            initialDiffFilePath = initialDiffFilePath,
+            showFilesDialog = showFilesDialog,
+            chatViewModel = chatViewModel,
+            phase5ViewModel = phase5ViewModel,
+            onDismissOverview = { showOverviewSheet = false },
+            onOpenDiff = { targetFile ->
+                val pid = activeProjectId ?: return@ChatOverlaysHost
+                showOverviewSheet = false
+                initialDiffFilePath = targetFile
+                showDiffDialog = true
+                phase5ViewModel.loadProjectDiff(pid)
+            },
+            onOpenFiles = {
+                val pid = activeProjectId ?: return@ChatOverlaysHost
+                showOverviewSheet = false
+                showFilesDialog = true
+                phase5ViewModel.loadProjectFiles(pid, "")
+            },
+            onDismissDiff = {
+                showDiffDialog = false
+                initialDiffFilePath = null
+                phase5ViewModel.clearDiffState()
+            },
+            onDismissFiles = {
+                showFilesDialog = false
+                phase5ViewModel.clearFilesState()
+            },
+            onOpenFileLink = openFileCitation,
+        )
+    }
+}
+
+@Composable
+private fun ChatContentSlot(
+    appState: AppUiState,
+    activeConversation: com.pocketagy.app.core.model.ConversationSummary?,
+    hasAnyRunning: Boolean,
+    chatViewModel: ChatViewModel,
+    appViewModel: AppViewModel,
+    onOpenDrawer: () -> Unit,
+    onOpenOverview: () -> Unit,
+    onShowAttachSheet: () -> Unit,
+    onOpenFileLink: (String) -> Unit,
+) {
+    val context = LocalContext.current
+    val chromeState by chatViewModel.chromeState.collectAsStateWithLifecycle()
+    val draftState by chatViewModel.draftState.collectAsStateWithLifecycle()
+    val transcriptState by chatViewModel.transcriptState.collectAsStateWithLifecycle()
+    val streamingStep by chatViewModel.streamingState.collectAsStateWithLifecycle()
+
+    var isListeningVoice by remember { mutableStateOf(false) }
+    var voicePrefix by remember { mutableStateOf("") }
+
+    val voiceController = remember(context) { VoiceDictationController(context.applicationContext) }
+    DisposableEffect(voiceController) {
+        onDispose { voiceController.destroy() }
+    }
+
+    val startVoiceDictation: () -> Unit = {
+        voicePrefix = draftState.draft.trimEnd()
+        voiceController.startListening(
+            onPartial = { partial ->
+                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, partial))
+            },
+            onFinal = { finalText ->
+                chatViewModel.updateDraft(mergeDictatedText(voicePrefix, finalText))
+            },
+            onError = { message ->
+                chatViewModel.showMessage(message)
+            },
+            onListeningChanged = { listening ->
+                isListeningVoice = listening
+            },
+        )
+    }
+
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startVoiceDictation()
+        } else {
+            chatViewModel.showMessage("Microphone permission is required for voice dictation.")
+        }
+    }
+
+    ChatScreen(
+        activeConversation = activeConversation,
+        activeConversationId = chromeState.activeConversationId,
+        projects = appState.projects,
+        selectedProjectId = appState.selectedProjectId,
+        selectedEngine = chromeState.selectedEngine,
+        hostLabel = appState.hostLabel,
+        isPaired = appState.isPaired,
+        socketState = appState.socketState,
+        isOnline = appState.isOnline,
+        hasAnyRunning = hasAnyRunning,
+        awaitingDesktopInput = chromeState.awaitingDesktopInput,
+        isPendingTurn = chromeState.isPendingTurn,
+        steps = transcriptState.steps,
+        streamingStep = streamingStep,
+        pendingMessages = transcriptState.pendingMessages,
+        isLoadingTranscript = transcriptState.isLoading,
+        draft = draftState.draft,
+        attachments = draftState.attachments,
+        isListeningVoice = isListeningVoice,
+        isSending = draftState.isSending,
+        artifactCount = chromeState.artifactCount,
+        models = appState.models,
+        isRefreshingModels = appState.isRefreshingModels,
+        selectedModelId = appState.selectedModelId,
+        selectedEffort = appState.selectedEffort,
+        snackbarMessage = chromeState.snackbarMessage,
+        onDraftChange = chatViewModel::updateDraft,
+        onRemoveAttachment = chatViewModel::removeAttachment,
+        onSelectProject = appViewModel::selectProject,
+        onEngineToggle = chatViewModel::setEngine,
+        onSelectModel = appViewModel::selectModel,
+        onSelectEffort = appViewModel::selectEffort,
+        onRefreshModels = appViewModel::refreshModels,
+        onOpenDrawer = onOpenDrawer,
+        onOpenOverview = onOpenOverview,
+        onNewConversation = chatViewModel::startNewConversation,
+        onSendPrompt = {
+            if (isListeningVoice) {
+                voiceController.stopListening()
+                isListeningVoice = false
+            }
+            chatViewModel.sendPrompt(
+                projectId = appState.selectedProjectId,
+                modelId = appState.selectedModelId,
+                effort = appState.selectedEffort,
+            )
+        },
+        onCancelTurn = chatViewModel::cancelTurn,
+        onAttachStub = onShowAttachSheet,
+        onMicStub = {
+            if (isListeningVoice) {
+                voiceController.stopListening()
+                isListeningVoice = false
+            } else {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.RECORD_AUDIO,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    startVoiceDictation()
+                } else {
+                    audioPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                }
+            }
+        },
+        onOpenArtifact = chatViewModel::openArtifact,
+        onOpenFileLink = onOpenFileLink,
+        onRetryPendingMessage = chatViewModel::retryPendingMessage,
+        onEditFailedMessage = chatViewModel::editFailedMessage,
+        onDismissPendingMessage = chatViewModel::dismissPendingMessage,
+        onSnackbarShown = chatViewModel::clearSnackbar,
+    )
+}
+
+@Composable
+private fun ChatOverlaysHost(
+    activeEngine: com.pocketagy.app.core.model.EngineKind,
+    activeProjectId: String?,
+    activeProjectName: String,
+    showOverviewSheet: Boolean,
+    showDiffDialog: Boolean,
+    initialDiffFilePath: String?,
+    showFilesDialog: Boolean,
+    chatViewModel: ChatViewModel,
+    phase5ViewModel: Phase5ViewModel,
+    onDismissOverview: () -> Unit,
+    onOpenDiff: (String?) -> Unit,
+    onOpenFiles: () -> Unit,
+    onDismissDiff: () -> Unit,
+    onDismissFiles: () -> Unit,
+    onOpenFileLink: (String) -> Unit,
+) {
+    val overlayState by chatViewModel.overlayState.collectAsStateWithLifecycle()
+
+    if (showOverviewSheet) {
+        OverviewBottomSheet(
+            engine = activeEngine,
+            projectName = activeProjectName,
+            hasProject = !activeProjectId.isNullOrBlank(),
+            overview = overlayState.overview,
+            isLoading = overlayState.isLoadingOverview,
+            onRefresh = chatViewModel::refreshOverview,
+            onOpenDiff = { onOpenDiff(null) },
+            onOpenFiles = onOpenFiles,
+            onOpenArtifact = { path ->
+                onDismissOverview()
+                chatViewModel.openArtifact(path)
+            },
+            onOpenModifiedFile = { filePath ->
+                onOpenDiff(filePath)
+            },
+            onDismiss = onDismissOverview,
+        )
+    }
+
+    if ((showDiffDialog || showFilesDialog) && !activeProjectId.isNullOrBlank()) {
+        val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
+        if (showDiffDialog) {
+            ProjectDiffDialog(
+                projectName = activeProjectName,
+                diff = phase5State.diffResponse,
+                isLoading = phase5State.isLoadingDiff,
+                error = phase5State.diffError,
+                initialFilePath = initialDiffFilePath,
+                onRefresh = { phase5ViewModel.loadProjectDiff(activeProjectId) },
+                onDismiss = onDismissDiff,
+            )
+        }
+        if (showFilesDialog) {
+            ProjectFilesDialog(
+                projectName = activeProjectName,
+                currentPath = phase5State.filesPath,
+                entries = phase5State.fileEntries,
+                isLoadingList = phase5State.isLoadingFiles,
+                listError = phase5State.filesError,
+                openedFile = phase5State.openedFile,
+                isLoadingFile = phase5State.isLoadingFileContent,
+                fileError = phase5State.fileContentError,
+                onNavigateDir = { dirPath ->
+                    phase5ViewModel.loadProjectFiles(activeProjectId, dirPath)
+                },
+                onOpenFile = { filePath ->
+                    phase5ViewModel.openProjectFile(activeProjectId, filePath)
+                },
+                onCloseFile = phase5ViewModel::closeProjectFile,
+                onRefresh = {
+                    phase5ViewModel.loadProjectFiles(activeProjectId, phase5State.filesPath)
+                },
+                onDismiss = onDismissFiles,
+            )
+        }
+    }
+
+    overlayState.openedArtifact?.let { artifact ->
+        ArtifactReaderDialog(
+            name = artifact.name,
+            mimeType = artifact.mimeType,
+            textContent = artifact.textContent,
+            imageBitmap = artifact.imageBitmap,
+            isLoading = artifact.isLoading,
+            error = artifact.error,
+            onOpenFileLink = onOpenFileLink,
+            onDismiss = chatViewModel::closeArtifact,
+        )
+    }
+
+    overlayState.pendingPermission?.let { permissionReq ->
+        AcpPermissionSheet(
+            request = permissionReq,
+            isSubmitting = overlayState.isSubmittingInteractive,
+            onDecision = chatViewModel::respondToPermission,
+        )
+    }
+
+    overlayState.pendingElicitation?.let { elicitReq ->
+        AcpElicitationSheet(
+            request = elicitReq,
+            isSubmitting = overlayState.isSubmittingInteractive,
+            onSubmit = chatViewModel::respondToElicitation,
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun AttachFileModalSheet(
+    onPickImage: () -> Unit,
+    onPickDocument: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 8.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Text(
+                text = "Attach to Prompt",
+                style = MaterialTheme.typography.titleMedium,
+                modifier = Modifier.padding(bottom = 6.dp),
+            )
+            AttachmentSourceRow(
+                icon = Icons.Rounded.Image,
+                title = "Photo or Image",
+                subtitle = "Pick from your gallery (up to 25 MB)",
+                onClick = onPickImage,
+            )
+            AttachmentSourceRow(
+                icon = Icons.Rounded.Description,
+                title = "Document or File",
+                subtitle = "Attach code, logs, PDFs, or text files",
+                onClick = onPickDocument,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+        }
+    }
+}
+
+@Composable
+private fun PairingRoute(
+    pairingViewModel: PairingViewModel,
+    appViewModel: AppViewModel,
+    deviceName: String,
+    canNavigateBack: Boolean,
+    onPaired: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val pairingState by pairingViewModel.uiState.collectAsStateWithLifecycle()
+
+    LaunchedEffect(pairingState.pairedSuccess) {
+        if (pairingState.pairedSuccess) {
+            pairingViewModel.consumePairedSuccess()
+            appViewModel.refreshAll(force = true)
+            onPaired()
+        }
+    }
+
+    PairingScreen(
+        hostUrl = pairingState.hostUrl,
+        pin = pairingState.pin,
+        health = pairingState.health,
+        isCheckingHealth = pairingState.isCheckingHealth,
+        isPairing = pairingState.isPairing,
+        errorMessage = pairingState.errorMessage,
+        canNavigateBack = canNavigateBack,
+        onHostUrlChange = pairingViewModel::updateHostUrl,
+        onPinChange = pairingViewModel::updatePin,
+        onTestConnection = pairingViewModel::testConnection,
+        onPairSubmitted = { pairingViewModel.pair(deviceName) },
+        onBack = onBack,
+    )
+}
+
+@Composable
+private fun SettingsRoute(
+    settingsViewModel: SettingsViewModel,
+    appViewModel: AppViewModel,
+    chatViewModel: ChatViewModel,
+    onOpenAppearanceStudio: () -> Unit,
+    onOpenPairing: () -> Unit,
+    onUnpaired: () -> Unit,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+    val settingsConnection by settingsViewModel.connection.collectAsStateWithLifecycle()
+    val profileError by settingsViewModel.profileError.collectAsStateWithLifecycle()
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            settingsViewModel.setBackgroundMonitorEnabled(true)
+        } else {
+            settingsViewModel.setBackgroundMonitorEnabled(false)
+            chatViewModel.showMessage("Notification permission is required for Active Agent Monitor.")
+        }
+    }
+
+    SettingsScreen(
+        themeMode = settings.themeMode,
+        dynamicColor = settings.dynamicColor,
+        backgroundMonitorEnabled = settings.backgroundMonitorEnabled,
+        hostUrl = settingsConnection.baseUrl,
+        hostName = settingsConnection.hostName,
+        isPaired = settingsConnection.isPaired,
+        activeProfile = settings.activeProfile,
+        lanUrl = settings.lanUrl,
+        remoteUrl = settings.remoteUrl,
+        profileError = profileError,
+        onSelectProfile = { profile ->
+            settingsViewModel.selectConnectionProfile(profile) {
+                appViewModel.refreshAll(force = true)
+            }
+        },
+        onSaveRemoteUrl = settingsViewModel::saveRemoteUrl,
+        onClearProfileError = settingsViewModel::clearProfileError,
+        onThemeModeChange = settingsViewModel::setThemeMode,
+        onDynamicColorChange = settingsViewModel::setDynamicColor,
+        onOpenAppearanceStudio = onOpenAppearanceStudio,
+        onBackgroundMonitorChange = { enabled ->
+            if (!enabled) {
+                settingsViewModel.setBackgroundMonitorEnabled(false)
+                AgentMonitorService.stop(context)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val granted = ContextCompat.checkSelfPermission(
+                    context,
+                    Manifest.permission.POST_NOTIFICATIONS,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (granted) {
+                    settingsViewModel.setBackgroundMonitorEnabled(true)
+                } else {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                }
+            } else {
+                settingsViewModel.setBackgroundMonitorEnabled(true)
+            }
+        },
+        onOpenPairing = onOpenPairing,
+        onUnpair = {
+            AgentMonitorService.stop(context)
+            settingsViewModel.unpair()
+            onUnpaired()
+        },
+        onBack = onBack,
+    )
+}
+
+@Composable
+private fun AppearanceRoute(
+    settingsViewModel: SettingsViewModel,
+    onBack: () -> Unit,
+) {
+    val context = LocalContext.current
+    val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
+    val appearanceMessage by settingsViewModel.appearanceMessage.collectAsStateWithLifecycle()
+
+    val wallpaperPickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia(),
+    ) { uri ->
+        if (uri != null) {
+            settingsViewModel.importCustomWallpaper(context, uri)
+        }
+    }
+
+    AppearanceStudioScreen(
+        themeMode = settings.themeMode,
+        dynamicColor = settings.dynamicColor,
+        appearance = settings.appearance,
+        snackbarMessage = appearanceMessage,
+        onThemeModeChange = settingsViewModel::setThemeMode,
+        onDynamicColorChange = settingsViewModel::setDynamicColor,
+        onUpdateAppearance = settingsViewModel::updateAppearance,
+        onPickCustomWallpaper = {
+            wallpaperPickerLauncher.launch(
+                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
+            )
+        },
+        onResetAppearance = settingsViewModel::resetAppearance,
+        onSnackbarShown = settingsViewModel::clearAppearanceMessage,
+        onBack = onBack,
+    )
+}
+
+@Composable
+private fun AutomationsRoute(
+    phase5ViewModel: Phase5ViewModel,
+    onBack: () -> Unit,
+) {
+    val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
+    AutomationsScreen(
+        automations = phase5State.automations,
+        isLoading = phase5State.isLoadingAutomations,
+        togglingId = phase5State.togglingAutomationId,
+        errorMessage = phase5State.automationsError,
+        onRefresh = phase5ViewModel::loadAutomations,
+        onToggle = phase5ViewModel::toggleAutomation,
+        onBack = onBack,
+    )
+}
+
+@Composable
+private fun PluginsRoute(
+    initialTab: PluginsTab,
+    phase5ViewModel: Phase5ViewModel,
+    onBack: () -> Unit,
+) {
+    val phase5State by phase5ViewModel.uiState.collectAsStateWithLifecycle()
+    PluginsScreen(
+        initialTab = initialTab,
+        plugins = phase5State.plugins,
+        crowdControlRuns = phase5State.crowdControlRuns,
+        isLoading = phase5State.isLoadingPlugins,
+        errorMessage = phase5State.pluginsError,
+        onRefresh = phase5ViewModel::loadPluginsAndRuns,
+        onBack = onBack,
+    )
 }
 
 @Composable
@@ -692,4 +1080,46 @@ private fun AttachmentSourceRow(
             )
         }
     }
+}
+
+private fun extractDecodedFilePath(rawUri: String): String? {
+    val withoutFragment = rawUri.substringBefore('#').trim()
+    val parsed = runCatching { Uri.parse(withoutFragment).path }.getOrNull()
+    val rawPath = parsed?.takeIf { it.isNotBlank() }
+        ?: withoutFragment.removePrefix("file://").let { Uri.decode(it) }
+    val cleaned = rawPath.trim()
+    if (cleaned.isEmpty()) return null
+    // Strip leading slash before Windows drive letters like "/C:/Users/..."
+    return if (cleaned.length >= 3 && cleaned[0] == '/' && cleaned[2] == ':') {
+        cleaned.substring(1)
+    } else {
+        cleaned
+    }
+}
+
+private fun resolveProjectAndRelativePath(
+    absoluteOrRelativePath: String,
+    activeProject: ProjectItem?,
+    allProjects: List<ProjectItem>,
+): Pair<String, String>? {
+    val normTarget = absoluteOrRelativePath.replace('\\', '/').trimEnd('/')
+    val candidates = buildList {
+        if (activeProject != null) add(activeProject)
+        allProjects.forEach { if (it.id != activeProject?.id) add(it) }
+    }
+    for (project in candidates) {
+        for (folder in project.folders) {
+            val normFolder = folder.replace('\\', '/').trimEnd('/')
+            if (normFolder.isNotEmpty() && normTarget.startsWith("$normFolder/", ignoreCase = true)) {
+                val rel = normTarget.substring(normFolder.length + 1)
+                if (rel.isNotBlank()) return project.id to rel
+            }
+        }
+    }
+    // Fall back to treating non-absolute paths as relative to the active project
+    val looksAbsolute = normTarget.startsWith("/") || (normTarget.length >= 2 && normTarget[1] == ':')
+    if (!looksAbsolute && activeProject != null && normTarget.isNotBlank()) {
+        return activeProject.id to normTarget
+    }
+    return null
 }

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.room.Room
 import com.pocketagy.app.core.network.BridgeApiClient
 import com.pocketagy.app.core.network.BridgeWebSocket
+import com.pocketagy.app.core.network.NetworkMonitor
 import com.pocketagy.app.core.security.TokenCipher
 import com.pocketagy.app.core.storage.ConnectionStore
 import com.pocketagy.app.core.storage.PocketAgyDao
@@ -40,8 +41,14 @@ object AppModule {
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(20, TimeUnit.SECONDS)
+        .pingInterval(15, TimeUnit.SECONDS)
         .build()
+
+    @Provides
+    @Singleton
+    fun provideNetworkMonitor(
+        @ApplicationContext context: Context,
+    ): NetworkMonitor = NetworkMonitor(context = context)
 
     @Provides
     @Singleton

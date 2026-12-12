@@ -1,4 +1,4 @@
-import type { Dirent } from "node:fs";
+import fsSync, { type Dirent } from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import {
@@ -34,6 +34,16 @@ export interface ArtifactFileContent {
   readonly sizeBytes: number;
   readonly updatedAt: string;
   readonly content: Buffer;
+}
+
+export interface ArtifactStreamDescriptor {
+  readonly path: string;
+  readonly name: string;
+  readonly mimeType: string;
+  readonly sizeBytes: number;
+  readonly updatedAt: string;
+  readonly etag: string;
+  readonly createReadStream: () => fsSync.ReadStream;
 }
 
 const MIME_BY_EXT: Record<string, string> = {
@@ -104,6 +114,9 @@ async function scanArtifactsRecursive(
     throw err;
   }
 
+  const subdirs: string[] = [];
+  const fileEntries: Array<{ readonly fullPath: string; readonly name: string }> = [];
+
   for (const entry of entries) {
     if (isExcludedEntryName(entry.name) || entry.isSymbolicLink()) {
       continue;
@@ -111,28 +124,30 @@ async function scanArtifactsRecursive(
 
     const fullPath = path.join(currentDir, entry.name);
     if (entry.isDirectory()) {
-      await scanArtifactsRecursive(rootDir, fullPath, items);
-      continue;
-    }
-
-    if (!entry.isFile()) {
-      continue;
-    }
-
-    try {
-      const stat = await fs.stat(fullPath);
-      const rel = path.relative(rootDir, fullPath).split(path.sep).join("/");
-      items.push({
-        path: rel,
-        name: entry.name,
-        mimeType: inferMimeType(entry.name),
-        sizeBytes: stat.size,
-        updatedAt: stat.mtime.toISOString(),
-      });
-    } catch {
-      // Skip transient or unreadable files without failing overview generation
+      subdirs.push(fullPath);
+    } else if (entry.isFile()) {
+      fileEntries.push({ fullPath, name: entry.name });
     }
   }
+
+  await Promise.all([
+    ...fileEntries.map(async ({ fullPath, name }) => {
+      try {
+        const stat = await fs.stat(fullPath);
+        const rel = path.relative(rootDir, fullPath).split(path.sep).join("/");
+        items.push({
+          path: rel,
+          name,
+          mimeType: inferMimeType(name),
+          sizeBytes: stat.size,
+          updatedAt: stat.mtime.toISOString(),
+        });
+      } catch {
+        // Skip transient or unreadable files without failing overview generation
+      }
+    }),
+    ...subdirs.map((subDir) => scanArtifactsRecursive(rootDir, subDir, items)),
+  ]);
 }
 
 function extractOverviewFromSteps(steps: readonly TranscriptStep[]): {
@@ -201,15 +216,16 @@ export async function listConversationOverview(
   };
 }
 
-/**
- * Reads a single artifact file inside `<brainDir>/<conversationId>/`,
- * rejecting path traversal, hidden directories, and `scratch/`.
- */
-export async function readArtifactFile(
+async function resolveSafeArtifactPath(
   brainDir: string,
   conversationId: string,
   relativePath: string,
-): Promise<ArtifactFileContent> {
+): Promise<{
+  readonly realTargetPath: string;
+  readonly normalizedRel: string;
+  readonly name: string;
+  readonly stat: fsSync.Stats;
+}> {
   assertSafeConversationId(conversationId);
 
   if (
@@ -264,17 +280,49 @@ export async function readArtifactFile(
     throw new Error(`Artifact path escapes safe containment: ${relativePath}`);
   }
 
-  const [stat, content] = await Promise.all([
-    fs.stat(realTargetPath),
-    fs.readFile(realTargetPath),
-  ]);
-
+  const stat = await fs.stat(realTargetPath);
   if (!stat.isFile()) {
     throw new Error(`Artifact path is not a regular file: ${relativePath}`);
   }
 
   const normalizedRel = segments.join("/");
   const name = segments[segments.length - 1] ?? normalizedRel;
+  return { realTargetPath, normalizedRel, name, stat };
+}
+
+/**
+ * Opens a stream descriptor for an artifact file without buffering its full bytes in RAM.
+ */
+export async function openArtifactStream(
+  brainDir: string,
+  conversationId: string,
+  relativePath: string,
+): Promise<ArtifactStreamDescriptor> {
+  const { realTargetPath, normalizedRel, name, stat } =
+    await resolveSafeArtifactPath(brainDir, conversationId, relativePath);
+  return {
+    path: normalizedRel,
+    name,
+    mimeType: inferMimeType(name),
+    sizeBytes: stat.size,
+    updatedAt: stat.mtime.toISOString(),
+    etag: `W/"${stat.size}-${Math.trunc(stat.mtimeMs)}"`,
+    createReadStream: () => fsSync.createReadStream(realTargetPath),
+  };
+}
+
+/**
+ * Reads a single artifact file inside `<brainDir>/<conversationId>/`,
+ * rejecting path traversal, hidden directories, and `scratch/`.
+ */
+export async function readArtifactFile(
+  brainDir: string,
+  conversationId: string,
+  relativePath: string,
+): Promise<ArtifactFileContent> {
+  const { realTargetPath, normalizedRel, name, stat } =
+    await resolveSafeArtifactPath(brainDir, conversationId, relativePath);
+  const content = await fs.readFile(realTargetPath);
 
   return {
     path: normalizedRel,

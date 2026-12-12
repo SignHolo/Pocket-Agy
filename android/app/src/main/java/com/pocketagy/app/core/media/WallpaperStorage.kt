@@ -6,6 +6,7 @@ import android.graphics.BitmapFactory
 import android.graphics.ImageDecoder
 import android.net.Uri
 import android.os.Build
+import android.util.LruCache
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -23,6 +24,25 @@ object WallpaperStorage {
     private const val WALLPAPER_DIR = "wallpapers"
     private const val MAX_DIMENSION_PX = 1920
     private const val JPEG_QUALITY = 90
+    private const val CACHE_MAX_KB = 16 * 1024
+
+    private val bitmapCache = object : LruCache<String, Bitmap>(CACHE_MAX_KB) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            max(1, value.byteCount / 1024)
+    }
+
+    fun fileCacheKey(path: String, maxDimension: Int = MAX_DIMENSION_PX, fallbackBlurRadius: Int = 0): String =
+        "file:$path|$maxDimension|$fallbackBlurRadius"
+
+    fun resourceCacheKey(resId: Int, blurRadius: Int): String =
+        "res:$resId|$blurRadius"
+
+    fun getCachedBitmap(key: String): Bitmap? =
+        bitmapCache.get(key)?.takeIf { !it.isRecycled }
+
+    fun clearCache() {
+        bitmapCache.evictAll()
+    }
 
     suspend fun importFromUri(context: Context, uri: Uri): Result<String> = withContext(Dispatchers.IO) {
         runCatching {
@@ -33,6 +53,7 @@ object WallpaperStorage {
             dir.listFiles()?.forEach { oldFile ->
                 runCatching { oldFile.delete() }
             }
+            clearCache()
 
             val outputFile = File(dir, "custom_wallpaper_${System.currentTimeMillis()}.jpg")
             try {
@@ -109,52 +130,64 @@ object WallpaperStorage {
         path: String,
         maxDimension: Int = MAX_DIMENSION_PX,
         fallbackBlurRadius: Int = 0,
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        runCatching {
-            val file = File(path)
-            if (!file.exists()) return@runCatching null
+    ): Bitmap? {
+        val key = fileCacheKey(path, maxDimension, fallbackBlurRadius)
+        getCachedBitmap(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val file = File(path)
+                if (!file.exists()) return@runCatching null
 
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeFile(path, bounds)
-            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeFile(path, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
 
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val bitmap = BitmapFactory.decodeFile(path, opts) ?: return@runCatching null
-            if (fallbackBlurRadius > 0) {
-                val blurred = fastBoxBlur(bitmap, fallbackBlurRadius)
-                if (blurred !== bitmap) bitmap.recycle()
-                blurred
-            } else {
-                bitmap
-            }
-        }.getOrNull()
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bitmap = BitmapFactory.decodeFile(path, opts) ?: return@runCatching null
+                val result = if (fallbackBlurRadius > 0) {
+                    val blurred = fastBoxBlur(bitmap, fallbackBlurRadius)
+                    if (blurred !== bitmap) bitmap.recycle()
+                    blurred
+                } else {
+                    bitmap
+                }
+                bitmapCache.put(key, result)
+                result
+            }.getOrNull()
+        }
     }
 
     suspend fun loadBlurredResource(
         context: Context,
         resId: Int,
         blurRadius: Int,
-    ): Bitmap? = withContext(Dispatchers.IO) {
-        runCatching {
-            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            BitmapFactory.decodeResource(context.resources, resId, bounds)
-            val opts = BitmapFactory.Options().apply {
-                inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 480)
-                inPreferredConfig = Bitmap.Config.ARGB_8888
-            }
-            val bitmap = BitmapFactory.decodeResource(context.resources, resId, opts)
-                ?: return@runCatching null
-            if (blurRadius > 0) {
-                val blurred = fastBoxBlur(bitmap, blurRadius)
-                if (blurred !== bitmap) bitmap.recycle()
-                blurred
-            } else {
-                bitmap
-            }
-        }.getOrNull()
+    ): Bitmap? {
+        val key = resourceCacheKey(resId, blurRadius)
+        getCachedBitmap(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeResource(context.resources, resId, bounds)
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, 480)
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bitmap = BitmapFactory.decodeResource(context.resources, resId, opts)
+                    ?: return@runCatching null
+                val result = if (blurRadius > 0) {
+                    val blurred = fastBoxBlur(bitmap, blurRadius)
+                    if (blurred !== bitmap) bitmap.recycle()
+                    blurred
+                } else {
+                    bitmap
+                }
+                bitmapCache.put(key, result)
+                result
+            }.getOrNull()
+        }
     }
 
     fun calculateInSampleSize(width: Int, height: Int, maxDimension: Int): Int {

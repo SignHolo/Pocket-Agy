@@ -122,6 +122,7 @@ export class UploadStore {
   private readonly maxFileSizeBytes: number;
   private readonly ttlMs: number;
   private readonly records = new Map<string, StagedUploadRecord>();
+  private sweepTimer: NodeJS.Timeout | null = null;
 
   public constructor(options: UploadStoreOptions) {
     this.uploadsDir = path.resolve(options.uploadsDir);
@@ -220,15 +221,80 @@ export class UploadStore {
     return true;
   }
 
-  public async pruneExpired(nowMs: number = Date.now()): Promise<number> {
+  public startPeriodicCleanup(intervalMs = 15 * 60 * 1000): void {
+    void this.sweepExpiredOnDisk().catch(() => undefined);
+    if (this.sweepTimer !== null) {
+      return;
+    }
+    this.sweepTimer = setInterval(() => {
+      void this.sweepExpiredOnDisk().catch(() => undefined);
+    }, intervalMs);
+    this.sweepTimer.unref();
+  }
+
+  public stopPeriodicCleanup(): void {
+    if (this.sweepTimer !== null) {
+      clearInterval(this.sweepTimer);
+      this.sweepTimer = null;
+    }
+  }
+
+  public async sweepExpiredOnDisk(nowMs: number = Date.now()): Promise<number> {
+    let removed = await this.pruneExpired(nowMs);
+    let entries: string[];
+    try {
+      entries = await fs.readdir(this.uploadsDir);
+    } catch {
+      return removed;
+    }
+    const activePaths = new Set(Array.from(this.records.values()).map((r) => path.resolve(r.localPath)));
+    for (const name of entries) {
+      const fullPath = path.resolve(this.uploadsDir, name);
+      if (activePaths.has(fullPath) || !isInsideDirectory(this.uploadsDir, fullPath)) {
+        continue;
+      }
+      try {
+        const stat = await fs.stat(fullPath);
+        if (stat.isFile() && nowMs - stat.mtimeMs >= this.ttlMs) {
+          await fs.rm(fullPath, { force: true });
+          removed += 1;
+        }
+      } catch {
+        // Ignore transient fs errors
+      }
+    }
+    return removed;
+  }
+
+  public pruneExpiredSync(nowMs: number = Date.now()): number {
     let removed = 0;
+    const toDeletePaths: string[] = [];
     for (const [uploadId, record] of this.records.entries()) {
       if (nowMs - record.createdAtMs >= this.ttlMs) {
         this.records.delete(uploadId);
-        await fs.rm(record.localPath, { force: true });
+        toDeletePaths.push(record.localPath);
         removed += 1;
       }
     }
+    for (const filePath of toDeletePaths) {
+      void fs.rm(filePath, { force: true }).catch(() => undefined);
+    }
+    return removed;
+  }
+
+  public async pruneExpired(nowMs: number = Date.now()): Promise<number> {
+    let removed = 0;
+    const toDeletePaths: string[] = [];
+    for (const [uploadId, record] of this.records.entries()) {
+      if (nowMs - record.createdAtMs >= this.ttlMs) {
+        this.records.delete(uploadId);
+        toDeletePaths.push(record.localPath);
+        removed += 1;
+      }
+    }
+    await Promise.all(
+      toDeletePaths.map((filePath) => fs.rm(filePath, { force: true }).catch(() => undefined)),
+    );
     return removed;
   }
 

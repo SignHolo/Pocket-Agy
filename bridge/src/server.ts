@@ -1,5 +1,7 @@
 import os from "node:os";
 import path from "node:path";
+import { promisify } from "node:util";
+import { gzip } from "node:zlib";
 import cors from "@fastify/cors";
 import multipart from "@fastify/multipart";
 import websocket from "@fastify/websocket";
@@ -16,7 +18,7 @@ import {
 import { formatMessageWithAttachments } from "./engines/liveAgy2/agentApiRunner.js";
 import {
   listConversationOverview,
-  readArtifactFile,
+  openArtifactStream,
 } from "./engines/liveAgy2/artifactReader.js";
 import {
   ConversationServiceError,
@@ -29,7 +31,8 @@ import {
 } from "./engines/liveAgy2/index.js";
 import {
   assertSafeConversationId,
-  readTranscript,
+  sliceTranscriptSteps,
+  TranscriptStore,
 } from "./engines/liveAgy2/transcriptReader.js";
 import { AgyCliService } from "./services/agyCliService.js";
 import {
@@ -42,7 +45,11 @@ import {
   listCrowdControlRuns,
   listPlugins,
 } from "./services/pluginsService.js";
-import { loadProjects } from "./services/projectRegistry.js";
+import { ProjectPrefsStore } from "./services/projectPrefsStore.js";
+import {
+  applyProjectPreferences,
+  loadProjects,
+} from "./services/projectRegistry.js";
 import {
   UploadStore,
   UploadTooLargeError,
@@ -59,7 +66,9 @@ import {
 } from "./services/workspaceService.js";
 import { StreamHub } from "./ws/streamHub.js";
 
+const gzipAsync = promisify(gzip);
 const DEFAULT_MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const COMPRESS_THRESHOLD_BYTES = 1024;
 
 const pairExchangeBodySchema = z.object({
   pin: z.string().regex(/^\d{6}$/),
@@ -105,6 +114,8 @@ const updateConversationBodySchema = z.object({
 
 const transcriptQuerySchema = z.object({
   afterStepIndex: z.coerce.number().int().min(-1).default(-1),
+  beforeStepIndex: z.coerce.number().int().min(0).optional(),
+  limit: z.coerce.number().int().min(1).max(500).optional(),
 });
 
 const sendMessageBodySchema = z.object({
@@ -132,6 +143,20 @@ const automationToggleBodySchema = z.object({
   enabled: z.boolean(),
 });
 
+const updateProjectBodySchema = z.object({
+  pinned: z.boolean().optional(),
+  starred: z.boolean().optional(),
+});
+
+const listModelsQuerySchema = z.object({
+  refresh: z
+    .union([z.boolean(), z.enum(["true", "false", "1", "0"])])
+    .transform((val) =>
+      typeof val === "boolean" ? val : val === "true" || val === "1",
+    )
+    .optional(),
+});
+
 const workspaceFilesQuerySchema = z.object({
   path: z.string().default(""),
 });
@@ -142,6 +167,7 @@ const workspaceFileContentQuerySchema = z.object({
 
 export interface ServerDeps {
   readonly pairing?: PairingManager | undefined;
+  readonly projectPrefs?: ProjectPrefsStore | undefined;
   readonly liveEngine?: LiveAgy2Engine | undefined;
   readonly acpEngine?: AcpEngine | undefined;
   readonly uploadStore?: UploadStore | undefined;
@@ -153,6 +179,7 @@ export interface ServerDeps {
 export interface ServerContext {
   readonly app: FastifyInstance;
   readonly pairing: PairingManager;
+  readonly projectPrefs: ProjectPrefsStore;
   readonly liveEngine: LiveAgy2Engine;
   readonly acpEngine: AcpEngine;
   readonly uploadStore: UploadStore;
@@ -205,38 +232,106 @@ export async function createServer(
       files: 5,
     },
   });
-  await app.register(websocket);
+  await app.register(websocket, {
+    options: {
+      perMessageDeflate: {
+        threshold: COMPRESS_THRESHOLD_BYTES,
+      },
+    },
+  });
+
+  // Lightweight built-in gzip compression for REST JSON/text responses >= 1 KB (zero extra deps)
+  app.addHook("onSend", async (request, reply, payload) => {
+    const acceptEncoding = request.headers["accept-encoding"];
+    if (
+      typeof acceptEncoding !== "string" ||
+      !acceptEncoding.includes("gzip") ||
+      reply.getHeader("content-encoding")
+    ) {
+      return payload;
+    }
+    const contentType = String(reply.getHeader("content-type") ?? "").toLowerCase();
+    const isCompressible =
+      contentType.includes("application/json") ||
+      contentType.includes("text/") ||
+      contentType.includes("svg+xml");
+    if (!isCompressible) {
+      return payload;
+    }
+
+    let rawBuffer: Buffer | null = null;
+    if (typeof payload === "string") {
+      if (Buffer.byteLength(payload, "utf8") < COMPRESS_THRESHOLD_BYTES) {
+        return payload;
+      }
+      rawBuffer = Buffer.from(payload, "utf8");
+    } else if (Buffer.isBuffer(payload)) {
+      if (payload.byteLength < COMPRESS_THRESHOLD_BYTES) {
+        return payload;
+      }
+      rawBuffer = payload;
+    }
+
+    if (!rawBuffer) {
+      return payload;
+    }
+
+    const compressed = await gzipAsync(rawBuffer);
+    reply.header("Content-Encoding", "gzip");
+    reply.header("Vary", "Accept-Encoding");
+    reply.removeHeader("Content-Length");
+    return compressed;
+  });
 
   const pairing =
     deps.pairing ??
     new PairingManager({
       storageFilePath: path.join(config.dataDir, "devices.json"),
     });
+  const projectPrefs =
+    deps.projectPrefs ??
+    new ProjectPrefsStore({
+      storageFilePath: path.join(config.dataDir, "project-prefs.json"),
+    });
   const liveEngine = deps.liveEngine ?? new LiveAgy2Engine(config);
   const acpEngine =
     deps.acpEngine ?? new AcpEngine({ projectsDir: config.projectsDir });
   const uploadStore =
     deps.uploadStore ?? new UploadStore({ uploadsDir: config.uploadsDir });
-  const agyCli = deps.agyCli ?? new AgyCliService();
+  const agyCli =
+    deps.agyCli ?? new AgyCliService({ swrMaxStaleMs: 5 * 60_000 });
+  const transcriptStore = new TranscriptStore();
   const streamHub = new StreamHub({
     protocolVersion: config.protocolVersion,
     hostMode: config.hostMode,
     brainDir: config.antigravityBrainDir,
+    projectsDir: config.projectsDir,
+    projectPrefs,
     liveEngine,
     acpEngine,
+    agyCli,
+    transcriptStore,
     pollIntervalMs: deps.pollIntervalMs,
   });
+
+  uploadStore.startPeriodicCleanup();
 
   const redact = (text: string): string =>
     redactSecret(text, config.antigravityCsrfToken ?? "");
 
   app.addHook("onClose", async () => {
+    uploadStore.stopPeriodicCleanup();
     liveEngine.stopBackgroundSync();
     streamHub.closeAll();
     acpEngine.close();
+    await Promise.all([
+      liveEngine.flushCache().catch(() => undefined),
+      pairing.flush().catch(() => undefined),
+      projectPrefs.flush().catch(() => undefined),
+    ]);
   });
 
-  app.setErrorHandler((error, _request, reply) => {
+  app.setErrorHandler((error, request, reply) => {
     if (
       error instanceof AcpNotFoundError ||
       error instanceof AutomationNotFoundError ||
@@ -345,6 +440,12 @@ export async function createServer(
     const rawStatus =
       typeof errObj.statusCode === "number" ? errObj.statusCode : 500;
     const status = rawStatus >= 400 && rawStatus < 600 ? rawStatus : 500;
+    if (status >= 500) {
+      request.log.error(
+        { err: error, url: request.url, method: request.method },
+        "Unhandled 5xx bridge error",
+      );
+    }
     return reply.code(status).send({
       error: status >= 500 ? "INTERNAL_ERROR" : "BAD_REQUEST",
       message:
@@ -479,12 +580,38 @@ export async function createServer(
         });
       }
 
+      streamHub.disconnectDevice(parsed.data.deviceId);
       return reply.code(204).send();
     });
 
     authed.get("/api/v1/projects", async () => {
-      const projects = await loadProjects(config.projectsDir);
+      await projectPrefs.load();
+      const rawProjects = await loadProjects(config.projectsDir);
+      const projects = applyProjectPreferences(rawProjects, projectPrefs);
       return { projects };
+    });
+
+    authed.patch("/api/v1/projects/:projectId", async (request, reply) => {
+      const { projectId } = request.params as { projectId: string };
+      const parsed = updateProjectBodySchema.safeParse(request.body);
+      if (!parsed.success) {
+        return sendValidationError(reply, "INVALID_PROJECT_UPDATE", parsed.error);
+      }
+      await projectPrefs.load();
+      const rawProjects = await loadProjects(config.projectsDir);
+      const target = rawProjects.find((item) => item.id === projectId);
+      if (!target) {
+        return reply.code(404).send({
+          error: "PROJECT_NOT_FOUND",
+          message: `Project '${projectId}' was not found.`,
+        });
+      }
+
+      await projectPrefs.update(projectId, parsed.data);
+      const updatedProjects = applyProjectPreferences(rawProjects, projectPrefs);
+      streamHub.broadcastProjects(updatedProjects);
+      const updatedItem = updatedProjects.find((item) => item.id === projectId)!;
+      return reply.code(200).send(updatedItem);
     });
 
     authed.get("/api/v1/projects/:projectId/files", async (request, reply) => {
@@ -582,11 +709,13 @@ export async function createServer(
         };
       }
 
-      const acpList = await acpEngine.listConversations({
-        projectId: query.projectId,
-        includeArchived: query.includeArchived,
-        pageSize: query.pageSize,
-      });
+      const acpList = query.pageToken
+        ? { conversations: [], nextPageToken: null }
+        : await acpEngine.listConversations({
+            projectId: query.projectId,
+            includeArchived: query.includeArchived,
+            pageSize: query.pageSize,
+          });
 
       if (!liveEngine.isReady() && acpList.conversations.length > 0) {
         return {
@@ -603,10 +732,17 @@ export async function createServer(
       });
 
       const merged = [...acpList.conversations, ...live.conversations].sort(
-        (a, b) => b.updatedAt.localeCompare(a.updatedAt),
+        (a, b) => {
+          if (a.pinned !== b.pinned) {
+            return a.pinned ? -1 : 1;
+          }
+          return b.updatedAt.localeCompare(a.updatedAt);
+        },
       );
+      const bounded =
+        query.pageSize !== undefined ? merged.slice(0, query.pageSize) : merged;
       return {
-        conversations: merged,
+        conversations: bounded,
         nextPageToken: live.nextPageToken,
       };
     });
@@ -733,16 +869,38 @@ export async function createServer(
           );
         }
 
-        const steps = acpEngine.hasSession(safeId)
-          ? acpEngine.getTranscript(safeId, parsedQuery.data.afterStepIndex)
-          : await readTranscript(
-              config.antigravityBrainDir,
-              safeId,
-              parsedQuery.data.afterStepIndex,
-            );
+        if (acpEngine.hasSession(safeId)) {
+          const allAcp = acpEngine.getTranscript(safeId);
+          const paged = sliceTranscriptSteps(allAcp, {
+            afterStepIndex: parsedQuery.data.afterStepIndex,
+            beforeStepIndex: parsedQuery.data.beforeStepIndex,
+            limit: parsedQuery.data.limit,
+          });
+          return {
+            conversationId: safeId,
+            steps: paged.steps,
+            hasMore: paged.hasMore,
+          };
+        }
+
+        const snapshot = await transcriptStore.readSnapshot(
+          config.antigravityBrainDir,
+          safeId,
+          {
+            afterStepIndex: parsedQuery.data.afterStepIndex,
+            beforeStepIndex: parsedQuery.data.beforeStepIndex,
+            limit: parsedQuery.data.limit,
+          },
+        );
+        const ifNoneMatch = request.headers["if-none-match"];
+        if (typeof ifNoneMatch === "string" && ifNoneMatch === snapshot.etag) {
+          return reply.code(304).send();
+        }
+        reply.header("ETag", snapshot.etag);
         return {
           conversationId: safeId,
-          steps,
+          steps: snapshot.steps,
+          hasMore: snapshot.hasMore,
         };
       },
     );
@@ -801,6 +959,7 @@ export async function createServer(
           attachmentPaths:
             attachmentPaths.length > 0 ? attachmentPaths : undefined,
         });
+        streamHub.notifyLiveMessageDispatched(safeId);
 
         return reply.code(202).send({
           accepted: true,
@@ -816,7 +975,8 @@ export async function createServer(
         const safeId = parseSafeConversationId(conversationId);
         const steps = acpEngine.hasSession(safeId)
           ? acpEngine.getTranscript(safeId)
-          : await readTranscript(config.antigravityBrainDir, safeId);
+          : (await transcriptStore.readSnapshot(config.antigravityBrainDir, safeId))
+              .steps;
         return listConversationOverview(
           config.antigravityBrainDir,
           safeId,
@@ -840,12 +1000,20 @@ export async function createServer(
           );
         }
 
-        const artifact = await readArtifactFile(
+        const artifact = await openArtifactStream(
           config.antigravityBrainDir,
           safeId,
           parsedQuery.data.path,
         );
-        return reply.header("Content-Type", artifact.mimeType).send(artifact.content);
+        const ifNoneMatch = request.headers["if-none-match"];
+        if (typeof ifNoneMatch === "string" && ifNoneMatch === artifact.etag) {
+          return reply.code(304).send();
+        }
+        reply.header("Content-Type", artifact.mimeType);
+        reply.header("Content-Length", String(artifact.sizeBytes));
+        reply.header("ETag", artifact.etag);
+        reply.header("Cache-Control", "private, max-age=60");
+        return reply.send(artifact.createReadStream());
       },
     );
 
@@ -910,9 +1078,21 @@ export async function createServer(
       },
     );
 
-    authed.get("/api/v1/models", async (_request, reply) => {
+    authed.get("/api/v1/models", async (request, reply) => {
+      const parsedQuery = listModelsQuerySchema.safeParse(request.query);
+      if (!parsedQuery.success) {
+        return sendValidationError(reply, "INVALID_MODELS_QUERY", parsedQuery.error);
+      }
       try {
-        const models = await agyCli.listModels();
+        const rawModels = await agyCli.listModels(parsedQuery.data.refresh === true);
+        const observedAcpIds = acpEngine.getObservedAvailableModelIds();
+        const models =
+          observedAcpIds.size > 0
+            ? rawModels.map((model) => ({
+                ...model,
+                availableOnAcp: observedAcpIds.has(model.id),
+              }))
+            : rawModels;
         return { models };
       } catch (err) {
         return reply.code(502).send({
@@ -962,7 +1142,7 @@ export async function createServer(
         });
       }
 
-      await uploadStore.pruneExpired().catch(() => undefined);
+      uploadStore.pruneExpiredSync();
 
       return reply.code(201).send({
         uploadId: record.uploadId,
@@ -980,12 +1160,13 @@ export async function createServer(
       return;
     }
 
-    streamHub.attach(socket);
+    streamHub.attach(socket, device.deviceId);
   });
 
   return {
     app,
     pairing,
+    projectPrefs,
     liveEngine,
     acpEngine,
     uploadStore,

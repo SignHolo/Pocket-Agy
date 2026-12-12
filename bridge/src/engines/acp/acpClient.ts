@@ -1,22 +1,28 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import type { Readable, Writable } from "node:stream";
+import { resolveAgyExecutable } from "../../services/agyCliService.js";
 
 export interface AcpTransport {
   readonly stdin: Writable;
   readonly stdout: Readable;
   close(): void;
   onExit(listener: (code: number | null, signal: NodeJS.Signals | null) => void): void;
+  getStderrTail?(): string;
 }
 
 export type AcpTransportFactory = () => AcpTransport;
+
+const MAX_STDERR_TAIL_CHARS = 4096;
 
 export class StdioAcpTransport implements AcpTransport {
   private readonly child: ChildProcess;
   public readonly stdin: Writable;
   public readonly stdout: Readable;
+  private stderrTail = "";
 
   public constructor(command: string = "agy", args: readonly string[] = ["acp"]) {
-    const child = spawn(command, [...args], {
+    const resolvedCommand = command === "agy" ? resolveAgyExecutable("agy") : command;
+    const child = spawn(resolvedCommand, [...args], {
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
@@ -28,8 +34,20 @@ export class StdioAcpTransport implements AcpTransport {
     this.child = child;
     this.stdin = child.stdin;
     this.stdout = child.stdout;
-    // Drain stderr silently to prevent child pipe backpressure
-    child.stderr?.resume();
+    // Prevent uncaught EPIPE errors if child exits while writing
+    this.stdin.on("error", () => undefined);
+    // Capture bounded stderr tail for crash diagnostics without backpressuring child pipe
+    child.stderr?.setEncoding("utf8");
+    child.stderr?.on("data", (chunk: string) => {
+      this.stderrTail += chunk;
+      if (this.stderrTail.length > MAX_STDERR_TAIL_CHARS) {
+        this.stderrTail = this.stderrTail.slice(-MAX_STDERR_TAIL_CHARS);
+      }
+    });
+  }
+
+  public getStderrTail(): string {
+    return this.stderrTail.trim();
   }
 
   public close(): void {
@@ -79,6 +97,8 @@ export type AcpServerRequestHandler = (
   params: Record<string, unknown>,
 ) => void;
 
+export type AcpCloseHandler = (error: Error) => void;
+
 /**
  * Bidirectional JSON-RPC 2.0 NDJSON client over stdio for official `agy acp` (ACP v1).
  */
@@ -91,6 +111,7 @@ export class AcpClient {
   private readonly pending = new Map<number, PendingRpcRequest>();
   private notificationHandler: AcpNotificationHandler | null = null;
   private serverRequestHandler: AcpServerRequestHandler | null = null;
+  private closeHandler: AcpCloseHandler | null = null;
 
   public constructor(transportFactory?: AcpTransportFactory) {
     this.transportFactory =
@@ -105,6 +126,10 @@ export class AcpClient {
     this.serverRequestHandler = handler;
   }
 
+  public setCloseHandler(handler: AcpCloseHandler | null): void {
+    this.closeHandler = handler;
+  }
+
   public async ensureInitialized(): Promise<void> {
     if (this.initPromise) {
       return this.initPromise;
@@ -115,14 +140,20 @@ export class AcpClient {
       this.transport = transport;
       this.lineBuffer = "";
 
+      transport.stdin.on("error", () => undefined);
       transport.stdout.setEncoding("utf8");
       transport.stdout.on("data", (chunk: string) => {
         this.handleChunk(chunk);
       });
 
       transport.onExit((code) => {
+        if (this.transport !== transport) {
+          return;
+        }
+        const tail = transport.getStderrTail?.();
+        const detail = tail ? ` stderr=${tail.slice(-300)}` : "";
         this.handleTransportClosed(
-          new Error(`agy acp process exited unexpectedly (code=${code ?? "null"}).`),
+          new Error(`agy acp process exited unexpectedly (code=${code ?? "null"}).${detail}`),
         );
       });
 
@@ -250,14 +281,18 @@ export class AcpClient {
 
   private handleChunk(chunk: string): void {
     this.lineBuffer += chunk;
-    let newlineIndex = this.lineBuffer.indexOf("\n");
+    let start = 0;
+    let newlineIndex = this.lineBuffer.indexOf("\n", start);
     while (newlineIndex >= 0) {
-      const line = this.lineBuffer.slice(0, newlineIndex).trim();
-      this.lineBuffer = this.lineBuffer.slice(newlineIndex + 1);
+      const line = this.lineBuffer.slice(start, newlineIndex).trim();
+      start = newlineIndex + 1;
       if (line.length > 0) {
         this.handleLine(line);
       }
-      newlineIndex = this.lineBuffer.indexOf("\n");
+      newlineIndex = this.lineBuffer.indexOf("\n", start);
+    }
+    if (start > 0) {
+      this.lineBuffer = this.lineBuffer.slice(start);
     }
   }
 
@@ -337,6 +372,11 @@ export class AcpClient {
     this.transport = null;
     this.initPromise = null;
     this.rejectAllPending(error);
+    try {
+      this.closeHandler?.(error);
+    } catch {
+      // Isolate close listener errors
+    }
   }
 
   private rejectAllPending(error: Error): void {

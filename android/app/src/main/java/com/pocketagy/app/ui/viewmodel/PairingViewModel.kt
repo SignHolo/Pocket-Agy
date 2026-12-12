@@ -4,8 +4,11 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.model.HealthResponse
+import com.pocketagy.app.core.network.ConnectionProfile
+import com.pocketagy.app.core.storage.SettingsStore
 import com.pocketagy.app.data.PocketAgyRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -27,10 +30,13 @@ data class PairingUiState(
 @HiltViewModel
 class PairingViewModel @Inject constructor(
     private val repository: PocketAgyRepository,
+    private val settingsStore: SettingsStore,
 ) : ViewModel() {
 
     private val _uiState = MutableStateFlow(PairingUiState())
     val uiState: StateFlow<PairingUiState> = _uiState.asStateFlow()
+
+    private var healthCheckJob: Job? = null
 
     init {
         viewModelScope.launch {
@@ -48,10 +54,13 @@ class PairingViewModel @Inject constructor(
     }
 
     fun updateHostUrl(url: String) {
+        healthCheckJob?.cancel()
+        healthCheckJob = null
         _uiState.update { state ->
             state.copy(
                 hostUrl = url,
                 health = null,
+                isCheckingHealth = false,
                 errorMessage = null,
             )
         }
@@ -73,34 +82,38 @@ class PairingViewModel @Inject constructor(
             _uiState.update { it.copy(errorMessage = "Enter a bridge host URL.") }
             return
         }
-        if (current.isCheckingHealth) {
-            return
-        }
 
+        healthCheckJob?.cancel()
         _uiState.update { it.copy(isCheckingHealth = true, errorMessage = null) }
-        viewModelScope.launch {
+        healthCheckJob = viewModelScope.launch {
             try {
                 repository.checkHealth(hostUrl)
                     .onSuccess { health ->
-                        _uiState.update {
-                            it.copy(
-                                health = health,
-                                isCheckingHealth = false,
-                                errorMessage = null,
-                            )
+                        if (_uiState.value.hostUrl.trim() == hostUrl) {
+                            _uiState.update {
+                                it.copy(
+                                    health = health,
+                                    isCheckingHealth = false,
+                                    errorMessage = null,
+                                )
+                            }
                         }
                     }
                     .onFailure { err ->
-                        _uiState.update {
-                            it.copy(
-                                health = null,
-                                isCheckingHealth = false,
-                                errorMessage = err.message ?: "Unable to reach bridge host.",
-                            )
+                        if (_uiState.value.hostUrl.trim() == hostUrl) {
+                            _uiState.update {
+                                it.copy(
+                                    health = null,
+                                    isCheckingHealth = false,
+                                    errorMessage = err.message ?: "Unable to reach bridge host.",
+                                )
+                            }
                         }
                     }
             } finally {
-                _uiState.update { it.copy(isCheckingHealth = false) }
+                if (_uiState.value.hostUrl.trim() == hostUrl) {
+                    _uiState.update { it.copy(isCheckingHealth = false) }
+                }
             }
         }
     }
@@ -121,7 +134,8 @@ class PairingViewModel @Inject constructor(
             return
         }
 
-        _uiState.update { it.copy(isPairing = true, errorMessage = null) }
+        healthCheckJob?.cancel()
+        _uiState.update { it.copy(isPairing = true, isCheckingHealth = false, errorMessage = null) }
         viewModelScope.launch {
             try {
                 repository.pair(
@@ -130,6 +144,14 @@ class PairingViewModel @Inject constructor(
                     deviceName = deviceName.trim().ifEmpty { "Android Device" },
                 )
                     .onSuccess {
+                        val normalized = hostUrl.trimEnd('/')
+                        if (normalized.startsWith("https://", ignoreCase = true)) {
+                            settingsStore.setRemoteUrl(normalized)
+                            settingsStore.setActiveProfile(ConnectionProfile.REMOTE)
+                        } else {
+                            settingsStore.setLanUrl(normalized)
+                            settingsStore.setActiveProfile(ConnectionProfile.LAN)
+                        }
                         _uiState.update {
                             it.copy(
                                 isPairing = false,
@@ -160,11 +182,13 @@ class PairingViewModel @Inject constructor(
     ) {
         val cleanHost = host.trim()
         val cleanPin = pin.trim()
+        healthCheckJob?.cancel()
         _uiState.update { state ->
             state.copy(
                 hostUrl = cleanHost.ifEmpty { state.hostUrl },
                 pin = cleanPin,
                 health = null,
+                isCheckingHealth = false,
                 errorMessage = null,
             )
         }

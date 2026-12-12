@@ -76,15 +76,21 @@ class DomainModelsTest {
                 {
                   "id": "gemini-2.5-pro",
                   "displayName": "Gemini 2.5 Pro",
+                  "family": "Gemini 2.5 Pro",
+                  "effort": null,
+                  "provider": "Gemini",
                   "availableOnLiveAgy2": true,
                   "availableOnAcp": true,
                   "contextWindow": 1000000
                 },
                 {
-                  "id": "claude-sonnet-4",
-                  "displayName": "Claude Sonnet 4",
+                  "id": "claude-sonnet-4-high",
+                  "displayName": "Claude Sonnet 4 (High)",
+                  "family": "Claude Sonnet 4",
+                  "effort": "high",
+                  "provider": "Claude",
                   "availableOnLiveAgy2": true,
-                  "availableOnAcp": false
+                  "availableOnAcp": true
                 }
               ]
             }
@@ -93,8 +99,25 @@ class DomainModelsTest {
         val response = json.decodeFromString(ModelsResponse.serializer(), raw)
         assertEquals(2, response.models.size)
         assertEquals("gemini-2.5-pro", response.models[0].id)
+        assertEquals("Gemini", response.models[0].provider)
         assertTrue(response.models[0].availableOnAcp)
-        assertFalse(response.models[1].availableOnAcp)
+        assertEquals("high", response.models[1].effort)
+        assertEquals("Claude Sonnet 4", response.models[1].family)
+        assertTrue(response.models[1].availableOnAcp)
+    }
+
+    @Test
+    fun decodesProjectItemWithPinnedAndStarredDefaults() {
+        val pinnedRaw = """{"id":"p1","name":"Pocket Agy","folders":["/repo"],"pinned":true,"starred":true}"""
+        val legacyRaw = """{"id":"p2","name":"Legacy","folders":[]}"""
+
+        val pinned = json.decodeFromString(com.pocketagy.app.core.model.ProjectItem.serializer(), pinnedRaw)
+        val legacy = json.decodeFromString(com.pocketagy.app.core.model.ProjectItem.serializer(), legacyRaw)
+
+        assertTrue(pinned.pinned)
+        assertTrue(pinned.starred)
+        assertFalse(legacy.pinned)
+        assertFalse(legacy.starred)
     }
 
     @Test
@@ -170,6 +193,7 @@ class DomainModelsTest {
         val transcriptRaw = """
             {
               "conversationId": "conv-1",
+              "hasMore": true,
               "steps": [
                 {
                   "stepIndex": 0,
@@ -205,6 +229,7 @@ class DomainModelsTest {
 
         val transcript = json.decodeFromString(TranscriptResponse.serializer(), transcriptRaw)
         assertEquals("conv-1", transcript.conversationId)
+        assertTrue(transcript.hasMore)
         assertEquals(2, transcript.steps.size)
         assertEquals("Hello", transcript.steps[0].content)
         assertEquals("read_file", transcript.steps[1].toolCalls[0].name)

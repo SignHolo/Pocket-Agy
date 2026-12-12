@@ -11,6 +11,7 @@ private const val HOUR_MILLIS = 3_600_000L
 private const val DAY_MILLIS = 86_400_000L
 private const val DAYS_PER_WEEK = 7L
 private const val MAX_RELATIVE_WEEKS = 5L
+private val MONTH_DAY_FORMATTER: DateTimeFormatter = DateTimeFormatter.ofPattern("MMM d", Locale.US)
 
 /**
  * Formats an ISO-8601 timestamp into a compact Antigravity-style relative label:
@@ -48,7 +49,7 @@ internal fun formatRelativeTime(
     val weeks = days / DAYS_PER_WEEK
     if (weeks < MAX_RELATIVE_WEEKS) return "${weeks}w"
 
-    return DateTimeFormatter.ofPattern("MMM d", Locale.US)
+    return MONTH_DAY_FORMATTER
         .withZone(zoneId)
         .format(instant)
 }

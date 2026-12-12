@@ -15,14 +15,19 @@ import com.pocketagy.app.ui.theme.AppearanceConfig
 import com.pocketagy.app.ui.theme.ThemeMode
 import com.pocketagy.app.ui.theme.WallpaperKind
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 @HiltViewModel
@@ -31,16 +36,27 @@ class SettingsViewModel @Inject constructor(
     private val repository: PocketAgyRepository,
 ) : ViewModel() {
 
+    private val appearanceMutex = Mutex()
+    private var appearanceSaveJob: Job? = null
+    private val _pendingAppearance = MutableStateFlow<AppearanceConfig?>(null)
+
     private val _profileError = MutableStateFlow<String?>(null)
     val profileError: StateFlow<String?> = _profileError.asStateFlow()
 
     private val _appearanceMessage = MutableStateFlow<String?>(null)
     val appearanceMessage: StateFlow<String?> = _appearanceMessage.asStateFlow()
 
-    val settings: StateFlow<AppSettings> = settingsStore.settings.stateIn(
+    val isSettingsHydrated: StateFlow<Boolean> = settingsStore.isHydrated
+
+    val settings: StateFlow<AppSettings> = combine(
+        settingsStore.settings,
+        _pendingAppearance,
+    ) { persisted, pending ->
+        if (pending != null) persisted.copy(appearance = pending) else persisted
+    }.stateIn(
         scope = viewModelScope,
         started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = AppSettings(),
+        initialValue = settingsStore.currentSettingsOrNull() ?: AppSettings(),
     )
 
     val connection: StateFlow<ConnectionConfig> = repository.connection
@@ -68,9 +84,20 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun updateAppearance(transform: (AppearanceConfig) -> AppearanceConfig) {
-        viewModelScope.launch {
-            val current = settingsStore.settings.first().appearance
-            settingsStore.updateAppearance(transform(current))
+        val base = _pendingAppearance.value ?: settings.value.appearance
+        val next = transform(base).normalized()
+        _pendingAppearance.value = next
+
+        appearanceSaveJob?.cancel()
+        appearanceSaveJob = viewModelScope.launch {
+            delay(APPEARANCE_DEBOUNCE_MS)
+            val toPersist = _pendingAppearance.value ?: return@launch
+            appearanceMutex.withLock {
+                settingsStore.updateAppearance(toPersist)
+            }
+            if (_pendingAppearance.value == toPersist) {
+                _pendingAppearance.value = null
+            }
         }
     }
 
@@ -79,13 +106,19 @@ class SettingsViewModel @Inject constructor(
             val result = WallpaperStorage.importFromUri(context.applicationContext, uri)
             result.fold(
                 onSuccess = { savedPath ->
-                    val current = settingsStore.settings.first().appearance
-                    settingsStore.updateAppearance(
-                        current.copy(
-                            wallpaperKind = WallpaperKind.CUSTOM_PHOTO,
-                            customWallpaperPath = savedPath,
-                        ),
-                    )
+                    val current = _pendingAppearance.value ?: settingsStore.settings.first().appearance
+                    val updated = current.copy(
+                        wallpaperKind = WallpaperKind.CUSTOM_PHOTO,
+                        customWallpaperPath = savedPath,
+                    ).normalized()
+                    _pendingAppearance.value = updated
+                    appearanceSaveJob?.cancel()
+                    appearanceMutex.withLock {
+                        settingsStore.updateAppearance(updated)
+                    }
+                    if (_pendingAppearance.value == updated) {
+                        _pendingAppearance.value = null
+                    }
                     _appearanceMessage.value = "Custom wallpaper applied."
                 },
                 onFailure = { err ->
@@ -96,8 +129,15 @@ class SettingsViewModel @Inject constructor(
     }
 
     fun resetAppearance() {
+        appearanceSaveJob?.cancel()
+        _pendingAppearance.value = AppearanceConfig.Default
         viewModelScope.launch {
-            settingsStore.resetAppearance()
+            appearanceMutex.withLock {
+                settingsStore.resetAppearance()
+            }
+            if (_pendingAppearance.value == AppearanceConfig.Default) {
+                _pendingAppearance.value = null
+            }
             _appearanceMessage.value = "Appearance reset to defaults."
         }
     }
@@ -176,5 +216,6 @@ class SettingsViewModel @Inject constructor(
 
     private companion object {
         const val REDACTED_TOKEN = "__redacted__"
+        const val APPEARANCE_DEBOUNCE_MS = 120L
     }
 }

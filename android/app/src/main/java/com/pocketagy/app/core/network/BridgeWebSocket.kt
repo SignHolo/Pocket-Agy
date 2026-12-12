@@ -2,13 +2,14 @@ package com.pocketagy.app.core.network
 
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.decodeServerFrame
-import com.pocketagy.app.core.model.encodePing
 import com.pocketagy.app.core.model.encodeSubscribe
+import com.pocketagy.app.core.model.encodeSubscribeGlobal
 import com.pocketagy.app.core.model.encodeUnsubscribe
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -16,7 +17,6 @@ import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -35,8 +35,12 @@ enum class SocketState {
 
 /**
  * Cursor-resumable WebSocket client for `/ws` on the Pocket Agy bridge.
- * Tracks highest seen `stepIndex` and `seq` per subscribed conversation so missed
- * transcript steps are automatically replayed after reconnect.
+ *
+ * Key properties:
+ * - Strictly ordered FIFO frame delivery via a single unbounded Channel drained by one coroutine.
+ * - Tracks highest seen `seq` across ALL sequenced frame types (live + ACP) and `stepIndex` per conversation.
+ * - Subscribes to global host sync (`subscribe_global`) on every open so Desktop changes push in real time.
+ * - Supports instant network-recovery reconnects, background pause/resume, and endpoint switching without dropping subscriptions.
  */
 class BridgeWebSocket(
     private val httpClient: OkHttpClient,
@@ -46,6 +50,7 @@ class BridgeWebSocket(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
 
+    private val inboundChannel = Channel<ServerFrame>(Channel.UNLIMITED)
     private val _frames = MutableSharedFlow<ServerFrame>(extraBufferCapacity = 256)
     val frames: SharedFlow<ServerFrame> = _frames.asSharedFlow()
 
@@ -60,9 +65,17 @@ class BridgeWebSocket(
     private var currentBaseUrl: String? = null
     private var currentToken: String? = null
     private var shouldReconnect: Boolean = false
+    private var isBackgroundPaused: Boolean = false
     private var reconnectAttempt: Int = 0
-    private var pingJob: Job? = null
     private var reconnectJob: Job? = null
+
+    init {
+        scope.launch {
+            for (frame in inboundChannel) {
+                _frames.emit(frame)
+            }
+        }
+    }
 
     fun connect(baseUrl: String, token: String) {
         val normalizedUrl = baseUrl.trim().trimEnd('/')
@@ -71,6 +84,7 @@ class BridgeWebSocket(
         }
 
         synchronized(lock) {
+            isBackgroundPaused = false
             if (
                 currentBaseUrl == normalizedUrl &&
                 currentToken == token &&
@@ -83,10 +97,13 @@ class BridgeWebSocket(
 
             reconnectJob?.cancel()
             reconnectJob = null
-            pingJob?.cancel()
-            pingJob = null
             activeWebSocket?.close(NORMAL_CLOSE_CODE, "reconnecting")
             activeWebSocket = null
+
+            val endpointChanged = currentBaseUrl != null && currentBaseUrl != normalizedUrl
+            if (endpointChanged) {
+                lastSeqByConversation.clear()
+            }
 
             currentBaseUrl = normalizedUrl
             currentToken = token
@@ -96,14 +113,21 @@ class BridgeWebSocket(
         }
     }
 
+    /**
+     * Switches host endpoint (e.g. LAN <-> Remote) while preserving active conversation
+     * subscriptions and step cursors so the open chat immediately resumes streaming.
+     */
+    fun switchEndpoint(baseUrl: String, token: String) {
+        connect(baseUrl, token)
+    }
+
     fun disconnect() {
         synchronized(lock) {
             shouldReconnect = false
+            isBackgroundPaused = false
             reconnectAttempt = 0
             reconnectJob?.cancel()
             reconnectJob = null
-            pingJob?.cancel()
-            pingJob = null
             activeWebSocket?.close(NORMAL_CLOSE_CODE, "client_disconnect")
             activeWebSocket = null
             currentBaseUrl = null
@@ -115,8 +139,80 @@ class BridgeWebSocket(
         }
     }
 
+    /**
+     * Cleanly closes the WebSocket while the app is backgrounded without discarding
+     * active subscriptions or cursors so foreground resume reconnects cleanly.
+     */
+    fun pauseForBackground() {
+        synchronized(lock) {
+            isBackgroundPaused = true
+            reconnectJob?.cancel()
+            reconnectJob = null
+            activeWebSocket?.close(NORMAL_CLOSE_CODE, "background_pause")
+            activeWebSocket = null
+            if (_connectionState.value != SocketState.AUTH_ERROR) {
+                _connectionState.value = SocketState.DISCONNECTED
+            }
+        }
+    }
+
+    fun resumeFromBackground() {
+        synchronized(lock) {
+            isBackgroundPaused = false
+            if (!shouldReconnect || currentBaseUrl == null || currentToken == null) {
+                return
+            }
+            if (
+                activeWebSocket != null &&
+                (_connectionState.value == SocketState.CONNECTED ||
+                    _connectionState.value == SocketState.CONNECTING)
+            ) {
+                return
+            }
+            reconnectJob?.cancel()
+            reconnectJob = null
+            reconnectAttempt = 0
+            openSocketLocked()
+        }
+    }
+
+    /**
+     * Cancels exponential backoff and immediately attempts reconnect when OS connectivity
+     * transitions online or switches networks (Wi-Fi <-> cellular).
+     */
+    fun onNetworkAvailable() {
+        synchronized(lock) {
+            if (!shouldReconnect || isBackgroundPaused) {
+                return
+            }
+            if (currentBaseUrl == null || currentToken == null) {
+                return
+            }
+            if (_connectionState.value == SocketState.CONNECTED) {
+                return
+            }
+            reconnectJob?.cancel()
+            reconnectJob = null
+            activeWebSocket?.cancel()
+            activeWebSocket = null
+            reconnectAttempt = 0
+            openSocketLocked()
+        }
+    }
+
+    fun advanceStepCursor(conversationId: String, stepIndex: Int) {
+        if (stepIndex < 0) return
+        synchronized(lock) {
+            val previous = lastStepIndexByConversation[conversationId]
+            if (previous == null || stepIndex > previous) {
+                lastStepIndexByConversation[conversationId] = stepIndex
+            }
+        }
+    }
+
     fun subscribe(conversationId: String, lastStepIndex: Int? = null) {
         synchronized(lock) {
+            val alreadySubscribed = activeSubscriptions.contains(conversationId)
             activeSubscriptions.add(conversationId)
             if (lastStepIndex != null) {
                 val previous = lastStepIndexByConversation[conversationId]
@@ -126,7 +222,7 @@ class BridgeWebSocket(
             val effectiveStep = lastStepIndexByConversation[conversationId] ?: lastStepIndex
             val effectiveSeq = lastSeqByConversation[conversationId]
             val ws = activeWebSocket
-            if (ws != null && _connectionState.value == SocketState.CONNECTED) {
+            if (ws != null && _connectionState.value == SocketState.CONNECTED && !alreadySubscribed) {
                 ws.send(
                     encodeSubscribe(
                         conversationId = conversationId,
@@ -178,27 +274,8 @@ class BridgeWebSocket(
         }
     }
 
-    private fun startPingLoopLocked(ws: WebSocket) {
-        pingJob?.cancel()
-        pingJob = scope.launch {
-            while (isActive) {
-                delay(PING_INTERVAL_MS)
-                val sent = synchronized(lock) {
-                    if (activeWebSocket === ws && _connectionState.value == SocketState.CONNECTED) {
-                        ws.send(encodePing(System.currentTimeMillis()))
-                    } else {
-                        false
-                    }
-                }
-                if (!sent) {
-                    break
-                }
-            }
-        }
-    }
-
     private fun scheduleReconnectLocked() {
-        if (!shouldReconnect || reconnectJob?.isActive == true) {
+        if (!shouldReconnect || isBackgroundPaused || reconnectJob?.isActive == true) {
             return
         }
         val delayMs = reconnectPolicy.nextDelayMs(reconnectAttempt)
@@ -206,7 +283,13 @@ class BridgeWebSocket(
         reconnectJob = scope.launch {
             delay(delayMs)
             synchronized(lock) {
-                if (shouldReconnect && activeWebSocket == null && currentBaseUrl != null && currentToken != null) {
+                if (
+                    shouldReconnect &&
+                    !isBackgroundPaused &&
+                    activeWebSocket == null &&
+                    currentBaseUrl != null &&
+                    currentToken != null
+                ) {
                     openSocketLocked()
                 }
             }
@@ -219,18 +302,23 @@ class BridgeWebSocket(
                 return
             }
             activeWebSocket = null
-            pingJob?.cancel()
-            pingJob = null
 
             if (code == AUTH_CLOSE_CODE) {
                 shouldReconnect = false
                 _connectionState.value = SocketState.AUTH_ERROR
-            } else if (shouldReconnect) {
+            } else if (shouldReconnect && !isBackgroundPaused) {
                 _connectionState.value = SocketState.DISCONNECTED
                 scheduleReconnectLocked()
             } else {
                 _connectionState.value = SocketState.DISCONNECTED
             }
+        }
+    }
+
+    private fun recordSeqLocked(conversationId: String, seq: Long) {
+        val prevSeq = lastSeqByConversation[conversationId] ?: 0L
+        if (seq > prevSeq) {
+            lastSeqByConversation[conversationId] = seq
         }
     }
 
@@ -245,7 +333,9 @@ class BridgeWebSocket(
                 reconnectJob?.cancel()
                 reconnectJob = null
                 _connectionState.value = SocketState.CONNECTED
-                startPingLoopLocked(webSocket)
+
+                // Subscribe to global host changes (sidebar deltas, projects, quota)
+                webSocket.send(encodeSubscribeGlobal())
 
                 for (convId in activeSubscriptions) {
                     webSocket.send(
@@ -267,32 +357,39 @@ class BridgeWebSocket(
                 }
                 when (frame) {
                     is ServerFrame.TranscriptStepFrame -> {
-                        val prevSeq = lastSeqByConversation[frame.conversationId] ?: 0L
-                        if (frame.seq > prevSeq) {
-                            lastSeqByConversation[frame.conversationId] = frame.seq
-                        }
+                        recordSeqLocked(frame.conversationId, frame.seq)
                         val prevStep = lastStepIndexByConversation[frame.conversationId]
                         if (prevStep == null || frame.step.stepIndex > prevStep) {
                             lastStepIndexByConversation[frame.conversationId] = frame.step.stepIndex
                         }
                     }
 
-                    is ServerFrame.ConversationStateFrame -> {
-                        val prevSeq = lastSeqByConversation[frame.conversationId] ?: 0L
-                        if (frame.seq > prevSeq) {
-                            lastSeqByConversation[frame.conversationId] = frame.seq
-                        }
-                    }
+                    is ServerFrame.ConversationStateFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.AcpDeltaFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.AcpToolCallFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.AcpTurnSnapshotFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.AcpPermissionRequestFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.AcpElicitationRequestFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
+
+                    is ServerFrame.SubscribeAckFrame ->
+                        recordSeqLocked(frame.conversationId, frame.lastSeq)
 
                     else -> Unit
                 }
             }
 
-            if (!_frames.tryEmit(frame)) {
-                scope.launch {
-                    _frames.emit(frame)
-                }
-            }
+            inboundChannel.trySend(frame)
         }
 
         override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
@@ -313,6 +410,5 @@ class BridgeWebSocket(
     private companion object {
         const val NORMAL_CLOSE_CODE = 1000
         const val AUTH_CLOSE_CODE = 4001
-        const val PING_INTERVAL_MS = 20_000L
     }
 }

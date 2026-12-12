@@ -6,12 +6,18 @@
   "oneOf": [
     { "$ref": "#/$defs/ClientSubscribe" },
     { "$ref": "#/$defs/ClientUnsubscribe" },
+    { "$ref": "#/$defs/ClientSubscribeGlobal" },
+    { "$ref": "#/$defs/ClientUnsubscribeGlobal" },
     { "$ref": "#/$defs/ClientPing" },
     { "$ref": "#/$defs/ServerHello" },
     { "$ref": "#/$defs/ServerPong" },
+    { "$ref": "#/$defs/ServerSubscribeAck" },
     { "$ref": "#/$defs/ServerTranscriptStep" },
     { "$ref": "#/$defs/ServerConversationState" },
+    { "$ref": "#/$defs/ServerConversationsDelta" },
+    { "$ref": "#/$defs/ServerProjectsUpdated" },
     { "$ref": "#/$defs/ServerAcpDelta" },
+    { "$ref": "#/$defs/ServerAcpTurnSnapshot" },
     { "$ref": "#/$defs/ServerAcpToolCall" },
     { "$ref": "#/$defs/ServerAcpPermissionRequest" },
     { "$ref": "#/$defs/ServerAcpElicitationRequest" },
@@ -36,6 +42,22 @@
       "properties": {
         "type": { "const": "unsubscribe" },
         "conversationId": { "type": "string" }
+      },
+      "additionalProperties": false
+    },
+    "ClientSubscribeGlobal": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "subscribe_global" }
+      },
+      "additionalProperties": false
+    },
+    "ClientUnsubscribeGlobal": {
+      "type": "object",
+      "required": ["type"],
+      "properties": {
+        "type": { "const": "unsubscribe_global" }
       },
       "additionalProperties": false
     },
@@ -66,6 +88,18 @@
         "ts": { "type": "integer" }
       }
     },
+    "ServerSubscribeAck": {
+      "type": "object",
+      "required": ["type", "conversationId", "latestSeq", "latestStepIndex"],
+      "properties": {
+        "type": { "const": "subscribe.ack" },
+        "conversationId": { "type": "string" },
+        "latestSeq": { "type": "integer", "minimum": 0 },
+        "latestStepIndex": { "type": "integer", "minimum": -1 },
+        "replayedCount": { "type": "integer", "minimum": 0 },
+        "resyncRequired": { "type": "boolean" }
+      }
+    },
     "ServerTranscriptStep": {
       "type": "object",
       "required": ["type", "seq", "conversationId", "step"],
@@ -89,6 +123,24 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       }
     },
+    "ServerConversationsDelta": {
+      "type": "object",
+      "required": ["type", "upserted", "deletedIds", "revision"],
+      "properties": {
+        "type": { "const": "conversations.delta" },
+        "upserted": { "type": "array", "items": { "type": "object" } },
+        "deletedIds": { "type": "array", "items": { "type": "string" } },
+        "revision": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "ServerProjectsUpdated": {
+      "type": "object",
+      "required": ["type", "projects"],
+      "properties": {
+        "type": { "const": "projects.updated" },
+        "projects": { "type": "array", "items": { "type": "object" } }
+      }
+    },
     "ServerAcpDelta": {
       "type": "object",
       "required": ["type", "seq", "conversationId", "channel", "delta"],
@@ -98,6 +150,18 @@
         "conversationId": { "type": "string" },
         "channel": { "enum": ["text", "thinking"] },
         "delta": { "type": "string" }
+      }
+    },
+    "ServerAcpTurnSnapshot": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "text", "thinking", "toolCalls"],
+      "properties": {
+        "type": { "const": "acp.turn_snapshot" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "text": { "type": "string" },
+        "thinking": { "type": "string" },
+        "toolCalls": { "type": "array", "items": { "type": "object" } }
       }
     },
     "ServerAcpToolCall": {

@@ -14,17 +14,21 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imeNestedScroll
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -40,6 +44,8 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.PushPin
+import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.ViewSidebar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -65,47 +71,122 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
+import androidx.compose.ui.input.nestedscroll.NestedScrollSource
+import androidx.compose.ui.input.nestedscroll.nestedScroll
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.RunState
+import com.pocketagy.app.core.model.ToolCallItem
 import com.pocketagy.app.core.model.TranscriptStep
+import com.pocketagy.app.core.network.SocketState
+import com.pocketagy.app.ui.chat.components.OptimisticUserMessageItem
+import com.pocketagy.app.ui.chat.components.ToolActivityGroupCard
 import com.pocketagy.app.ui.chat.components.TranscriptStepItem
 import com.pocketagy.app.ui.chat.composer.DefaultSlashCommands
 import com.pocketagy.app.ui.chat.composer.DraftAttachment
 import com.pocketagy.app.ui.chat.composer.EffortLevel
 import com.pocketagy.app.ui.chat.composer.ModelChoice
+import com.pocketagy.app.ui.chat.composer.ModelDisplayFormatter
 import com.pocketagy.app.ui.chat.composer.ModelPickerSheet
 import com.pocketagy.app.ui.chat.composer.PillComposer
-import androidx.compose.ui.graphics.Color
+import com.pocketagy.app.ui.common.HapticCue
+import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.components.WallpaperBackdrop
 import com.pocketagy.app.ui.theme.AcpBadgeAccent
 import com.pocketagy.app.ui.theme.LocalAppearanceConfig
+import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.StatusWarning
+import com.pocketagy.app.ui.viewmodel.PendingUserMessage
 import kotlinx.coroutines.launch
 
-@OptIn(ExperimentalMaterial3Api::class)
+private sealed interface ChatDisplayItem {
+    val stableKey: String
+    val contentType: String
+
+    data class SingleStep(val step: TranscriptStep) : ChatDisplayItem {
+        override val stableKey: String = "step_${step.stepIndex}"
+        override val contentType: String = step.role.lowercase()
+    }
+
+    data class ToolBatch(
+        val firstStepIndex: Int,
+        val toolCalls: List<ToolCallItem>,
+    ) : ChatDisplayItem {
+        override val stableKey: String = "tool_batch_$firstStepIndex"
+        override val contentType: String = "tool_batch"
+    }
+}
+
+private fun groupTranscriptForDisplay(steps: List<TranscriptStep>): List<ChatDisplayItem> {
+    if (steps.isEmpty()) return emptyList()
+    val result = ArrayList<ChatDisplayItem>(steps.size)
+    var i = 0
+    while (i < steps.size) {
+        val current = steps[i]
+        if (isToolOnlyStep(current)) {
+            val batchCalls = mutableListOf<ToolCallItem>()
+            val firstIdx = current.stepIndex
+            var j = i
+            while (j < steps.size && isToolOnlyStep(steps[j])) {
+                batchCalls.addAll(steps[j].toolCalls)
+                j++
+            }
+            if (j - i >= 2 || batchCalls.size >= 3) {
+                result.add(ChatDisplayItem.ToolBatch(firstStepIndex = firstIdx, toolCalls = batchCalls))
+            } else {
+                result.add(ChatDisplayItem.SingleStep(current))
+            }
+            i = j
+        } else {
+            result.add(ChatDisplayItem.SingleStep(current))
+            i++
+        }
+    }
+    return result
+}
+
+private fun isToolOnlyStep(step: TranscriptStep): Boolean =
+    !step.role.equals("user", ignoreCase = true) &&
+        step.toolCalls.isNotEmpty() &&
+        step.content.isNullOrBlank() &&
+        step.thinking.isNullOrBlank()
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     activeConversation: ConversationSummary?,
+    activeConversationId: String?,
     projects: List<ProjectItem>,
     selectedProjectId: String?,
     selectedEngine: EngineKind,
     hostLabel: String,
+    isPaired: Boolean,
+    socketState: SocketState,
+    isOnline: Boolean,
     hasAnyRunning: Boolean,
     awaitingDesktopInput: Boolean,
+    isPendingTurn: Boolean,
     steps: List<TranscriptStep>,
+    streamingStep: TranscriptStep?,
+    pendingMessages: List<PendingUserMessage>,
+    isLoadingTranscript: Boolean,
     draft: String,
     attachments: List<DraftAttachment> = emptyList(),
     isListeningVoice: Boolean = false,
     isSending: Boolean,
     artifactCount: Int,
     models: List<ModelChoice>,
+    isRefreshingModels: Boolean = false,
     selectedModelId: String?,
     selectedEffort: EffortLevel?,
     snackbarMessage: String?,
@@ -115,6 +196,7 @@ fun ChatScreen(
     onEngineToggle: (EngineKind) -> Unit,
     onSelectModel: (ModelChoice?) -> Unit,
     onSelectEffort: (EffortLevel?) -> Unit,
+    onRefreshModels: (Boolean) -> Unit = {},
     onOpenDrawer: () -> Unit,
     onOpenOverview: () -> Unit,
     onNewConversation: () -> Unit,
@@ -123,11 +205,16 @@ fun ChatScreen(
     onAttachStub: () -> Unit,
     onMicStub: () -> Unit,
     onOpenArtifact: (String) -> Unit,
+    onOpenFileLink: (String) -> Unit = {},
+    onRetryPendingMessage: (String) -> Unit = {},
+    onEditFailedMessage: (String) -> Unit = {},
+    onDismissPendingMessage: (String) -> Unit = {},
     onSnackbarShown: () -> Unit,
 ) {
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val view = LocalView.current
 
     var showModelPicker by remember { mutableStateOf(false) }
 
@@ -138,46 +225,112 @@ fun ChatScreen(
     val effectiveEngine = activeConversation?.engine ?: selectedEngine
     val isTurnActive = activeConversation?.runState == RunState.RUNNING ||
         activeConversation?.runState == RunState.CANCELLING ||
+        streamingStep != null ||
+        isPendingTurn ||
         isSending
 
     var statusStripDismissed by remember(
-        activeConversation?.id,
+        activeConversationId,
         awaitingDesktopInput,
         activeConversation?.runState,
-        isSending,
+        isPendingTurn,
     ) {
         mutableStateOf(false)
     }
 
-    val isNearBottom by remember {
+    val displayItems = remember(steps) { groupTranscriptForDisplay(steps) }
+    val showPendingThinkingIndicator = isTurnActive &&
+        streamingStep == null &&
+        (displayItems.isNotEmpty() || pendingMessages.isNotEmpty())
+    val hasCanvasContent = displayItems.isNotEmpty() ||
+        pendingMessages.isNotEmpty() ||
+        streamingStep != null
+
+    // Smart auto-follow state machine (ChatGPT/Claude Mobile grade: never fights upward scroll)
+    var autoFollowPinned by remember(activeConversationId) { mutableStateOf(true) }
+
+    val isAtBottomEdge by remember {
         derivedStateOf {
-            val layoutInfo = listState.layoutInfo
-            val totalItems = layoutInfo.totalItemsCount
-            if (totalItems == 0) {
+            val info = listState.layoutInfo
+            val total = info.totalItemsCount
+            if (total == 0) {
                 true
             } else {
-                val lastVisibleIndex = layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-                lastVisibleIndex >= totalItems - 2
+                val lastVisible = info.visibleItemsInfo.lastOrNull() ?: return@derivedStateOf true
+                val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+                lastVisible.index >= total - 1 &&
+                    (lastVisible.offset + lastVisible.size) <= viewportEnd + 48
             }
         }
     }
 
-    val showScrollToBottom by remember {
+    // Re-arm auto-follow only when user naturally scrolls back down to the bottom edge
+    LaunchedEffect(isAtBottomEdge, listState.isScrollInProgress) {
+        if (isAtBottomEdge && !listState.isScrollInProgress) {
+            autoFollowPinned = true
+        }
+    }
+
+    // Immediate unpin the very first pixel the user drags downward (scrolling UP into history)
+    val userScrollDetector = remember {
+        object : NestedScrollConnection {
+            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
+                if (source == NestedScrollSource.UserInput && available.y > 4f) {
+                    autoFollowPinned = false
+                }
+                return Offset.Zero
+            }
+        }
+    }
+
+    val showScrollToBottom by remember(hasCanvasContent) {
         derivedStateOf {
-            steps.isNotEmpty() && !isNearBottom
+            hasCanvasContent && !isAtBottomEdge
         }
     }
 
-    LaunchedEffect(activeConversation?.id) {
-        if (steps.isNotEmpty()) {
-            listState.scrollToItem(steps.lastIndex)
+    // Snap cleanly to bottom when switching to a different conversation once items appear
+    LaunchedEffect(activeConversationId, displayItems.isNotEmpty()) {
+        val total = listState.layoutInfo.totalItemsCount
+        if (activeConversationId != null && total > 0 && autoFollowPinned) {
+            listState.scrollToItem(total - 1, scrollOffset = 100_000)
         }
     }
 
-    val lastStep = steps.lastOrNull()
-    LaunchedEffect(steps.size, lastStep?.content?.length, lastStep?.thinking?.length) {
-        if (steps.isNotEmpty() && isNearBottom) {
-            listState.animateScrollToItem(steps.lastIndex)
+    // Smoothly bring newly sent optimistic user message into view
+    LaunchedEffect(pendingMessages.size) {
+        if (pendingMessages.isNotEmpty()) {
+            autoFollowPinned = true
+            val total = listState.layoutInfo.totalItemsCount
+            if (total > 0) {
+                listState.animateScrollToItem(total - 1)
+            }
+        }
+    }
+
+    // Pixel-level tail pinning while streaming or new steps arrive (no spring-restart stutter)
+    val streamingTickKey = (streamingStep?.content?.length ?: 0) +
+        (streamingStep?.thinking?.length ?: 0) +
+        (streamingStep?.toolCalls?.size ?: 0) * 10_000
+    LaunchedEffect(
+        displayItems.size,
+        streamingTickKey,
+        showPendingThinkingIndicator,
+        autoFollowPinned,
+    ) {
+        if (!autoFollowPinned) return@LaunchedEffect
+        val info = listState.layoutInfo
+        val total = info.totalItemsCount
+        if (total <= 0) return@LaunchedEffect
+        val lastVisible = info.visibleItemsInfo.lastOrNull()
+        if (lastVisible != null && lastVisible.index == total - 1) {
+            val viewportEnd = info.viewportEndOffset - info.afterContentPadding
+            val overflow = (lastVisible.offset + lastVisible.size) - viewportEnd
+            if (overflow > 0) {
+                listState.scrollBy(overflow.toFloat())
+            }
+        } else {
+            listState.scrollToItem(total - 1, scrollOffset = 100_000)
         }
     }
 
@@ -189,14 +342,15 @@ fun ChatScreen(
     }
 
     val selectedModelLabel = remember(models, selectedModelId, selectedEffort) {
-        val modelName = models.firstOrNull { it.id == selectedModelId }?.displayName
-            ?: selectedModelId
-            ?: "Auto"
-        if (selectedEffort != null) {
-            "$modelName · ${selectedEffort.label}"
-        } else {
-            modelName
-        }
+        ModelDisplayFormatter.formatComposerModelLabel(
+            models = models,
+            selectedModelId = selectedModelId,
+            selectedEffort = selectedEffort,
+        )
+    }
+
+    val modelLabelLookup: (String?) -> String? = remember(models) {
+        { rawId -> ModelDisplayFormatter.resolveModelDisplayName(rawId, models) }
     }
 
     val appearance = LocalAppearanceConfig.current
@@ -221,192 +375,301 @@ fun ChatScreen(
                         },
                         titleContentColor = MaterialTheme.colorScheme.onBackground,
                     ),
-                navigationIcon = {
-                    IconButton(onClick = onOpenDrawer) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.Menu,
-                                contentDescription = "Open Projects Drawer",
-                            )
-                            if (hasAnyRunning) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(8.dp)
-                                        .clip(CircleShape)
-                                        .background(StatusRunning),
+                    navigationIcon = {
+                        IconButton(onClick = onOpenDrawer) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Menu,
+                                    contentDescription = "Open Projects Drawer",
                                 )
+                                if (hasAnyRunning) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(StatusRunning),
+                                    )
+                                }
                             }
                         }
-                    }
-                },
-                title = {
-                    Column {
-                        Text(
-                            text = activeConversation?.title?.takeIf { it.isNotBlank() } ?: "New Conversation",
-                            style = MaterialTheme.typography.titleMedium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        val engineLabel = when (effectiveEngine) {
-                            EngineKind.LIVE_AGY2 -> "Live Agy 2.0"
-                            EngineKind.ACP -> "Interactive ACP"
-                        }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        ) {
-                            if (activeConversation?.runState == RunState.RUNNING) {
-                                PulsingDot(color = StatusRunning)
-                            }
+                    },
+                    title = {
+                        Column {
                             Text(
-                                text = "$effectiveProjectName · $engineLabel",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                text = activeConversation?.title?.takeIf { it.isNotBlank() }
+                                    ?: if (activeConversationId != null) "Conversation" else "New Conversation",
+                                style = MaterialTheme.typography.titleMedium,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
-                        }
-                    }
-                },
-                actions = {
-                    IconButton(onClick = onOpenOverview) {
-                        Box(contentAlignment = Alignment.Center) {
-                            Icon(
-                                imageVector = Icons.Rounded.ViewSidebar,
-                                contentDescription = "Overview Sheet",
-                            )
-                            if (artifactCount > 0) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .size(7.dp)
-                                        .clip(CircleShape)
-                                        .background(MaterialTheme.colorScheme.primary),
+                            val engineLabel = when (effectiveEngine) {
+                                EngineKind.LIVE_AGY2 -> "Live Agy 2.0"
+                                EngineKind.ACP -> "Interactive ACP"
+                            }
+                            val connectionSuffix = when {
+                                !isPaired -> " · Not paired"
+                                !isOnline -> " · Offline"
+                                socketState == SocketState.AUTH_ERROR -> " · Auth error"
+                                socketState == SocketState.CONNECTING -> " · Reconnecting…"
+                                socketState == SocketState.DISCONNECTED -> " · Offline"
+                                else -> ""
+                            }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                when {
+                                    isTurnActive -> PulsingDot(color = StatusRunning)
+                                    !isOnline || socketState == SocketState.DISCONNECTED -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f)),
+                                        )
+                                    }
+                                    socketState == SocketState.CONNECTING -> PulsingDot(color = StatusWarning)
+                                    socketState == SocketState.AUTH_ERROR -> {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(6.dp)
+                                                .clip(CircleShape)
+                                                .background(StatusError),
+                                        )
+                                    }
+                                }
+                                Text(
+                                    text = "$effectiveProjectName · $engineLabel$connectionSuffix",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (socketState == SocketState.AUTH_ERROR) {
+                                        StatusError
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
-                    }
-                    IconButton(onClick = onNewConversation) {
-                        Icon(
-                            imageVector = Icons.Rounded.Add,
-                            contentDescription = "New Chat",
-                        )
-                    }
-                },
-            )
-        },
-        bottomBar = {
-            Column(modifier = Modifier.fillMaxWidth()) {
-                AnimatedVisibility(
-                    visible = (isTurnActive || awaitingDesktopInput) && !statusStripDismissed,
-                    enter = fadeIn(),
-                    exit = fadeOut(),
-                ) {
-                    LiveStatusStrip(
-                        awaitingDesktopInput = awaitingDesktopInput,
-                        isCancelling = activeConversation?.runState == RunState.CANCELLING,
-                        hostLabel = hostLabel,
-                        onDismiss = { statusStripDismissed = true },
-                    )
-                }
-
-                val canStop = activeConversation?.capabilities?.canCancelTurn
-                    ?: (effectiveEngine == EngineKind.ACP)
-
-                PillComposer(
-                    value = draft,
-                    onValueChange = onDraftChange,
-                    placeholder = if (effectiveEngine == EngineKind.LIVE_AGY2) {
-                        "Message Antigravity 2.0..."
-                    } else {
-                        "Message Interactive ACP..."
                     },
-                    selectedModelLabel = selectedModelLabel,
-                    isTurnActive = isTurnActive,
-                    canStop = canStop,
-                    enabled = !isSending,
-                    slashCommands = DefaultSlashCommands,
-                    onSend = onSendPrompt,
-                    onStop = onCancelTurn,
-                    onAttach = onAttachStub,
-                    onMic = onMicStub,
-                    onOpenModelPicker = { showModelPicker = true },
-                    attachments = attachments,
-                    onRemoveAttachment = onRemoveAttachment,
-                    isListeningVoice = isListeningVoice,
-                )
-            }
-        },
-    ) { innerPadding ->
-        Box(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding),
-        ) {
-            if (steps.isEmpty()) {
-                EmptyChatHero(
-                    projects = projects,
-                    selectedProjectId = selectedProjectId,
-                    selectedProjectName = effectiveProjectName,
-                    selectedEngine = effectiveEngine,
-                    hostLabel = hostLabel,
-                    onSelectProject = onSelectProject,
-                    onEngineToggle = onEngineToggle,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(appearance.messageDensity.stepSpacingDp.dp),
-                ) {
-                    items(
-                        items = steps,
-                        key = { it.stepIndex },
-                        contentType = { it.role.lowercase() },
-                    ) { step ->
-                        val isStepStreaming = isTurnActive &&
-                            step.stepIndex == lastStep?.stepIndex &&
-                            step.role.equals("assistant", ignoreCase = true)
-                        TranscriptStepItem(
-                            step = step,
-                            isStreaming = isStepStreaming,
-                            onOpenArtifact = onOpenArtifact,
-                        )
-                    }
-                }
-
-                AnimatedVisibility(
-                    visible = showScrollToBottom,
-                    enter = fadeIn() + scaleIn(initialScale = 0.85f),
-                    exit = fadeOut() + scaleOut(targetScale = 0.85f),
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 16.dp, bottom = 14.dp),
-                ) {
-                    SmallFloatingActionButton(
-                        onClick = {
-                            coroutineScope.launch {
-                                if (steps.isNotEmpty()) {
-                                    listState.animateScrollToItem(steps.lastIndex)
+                    actions = {
+                        IconButton(onClick = onOpenOverview) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Rounded.ViewSidebar,
+                                    contentDescription = "Overview Sheet",
+                                )
+                                if (artifactCount > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(MaterialTheme.colorScheme.primary),
+                                    )
                                 }
                             }
-                        },
-                        shape = CircleShape,
-                        containerColor = MaterialTheme.colorScheme.surfaceVariant,
-                        contentColor = MaterialTheme.colorScheme.onSurface,
+                        }
+                        IconButton(onClick = onNewConversation) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = "New Chat",
+                            )
+                        }
+                    },
+                )
+            },
+            bottomBar = {
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    AnimatedVisibility(
+                        visible = (isTurnActive || awaitingDesktopInput) && !statusStripDismissed,
+                        enter = fadeIn(),
+                        exit = fadeOut(),
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.KeyboardArrowDown,
-                            contentDescription = "Scroll to bottom",
+                        LiveStatusStrip(
+                            awaitingDesktopInput = awaitingDesktopInput,
+                            isCancelling = activeConversation?.runState == RunState.CANCELLING,
+                            hostLabel = hostLabel,
+                            onDismiss = { statusStripDismissed = true },
                         )
+                    }
+
+                    val canStop = activeConversation?.capabilities?.canCancelTurn
+                        ?: (effectiveEngine == EngineKind.ACP)
+
+                    PillComposer(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        placeholder = if (effectiveEngine == EngineKind.LIVE_AGY2) {
+                            "Message Antigravity 2.0…"
+                        } else {
+                            "Message Interactive ACP…"
+                        },
+                        selectedModelLabel = selectedModelLabel,
+                        isTurnActive = isTurnActive,
+                        canStop = canStop,
+                        enabled = true,
+                        slashCommands = DefaultSlashCommands,
+                        onSend = onSendPrompt,
+                        onStop = onCancelTurn,
+                        onAttach = onAttachStub,
+                        onMic = onMicStub,
+                        onOpenModelPicker = { showModelPicker = true },
+                        attachments = attachments,
+                        onRemoveAttachment = onRemoveAttachment,
+                        isListeningVoice = isListeningVoice,
+                    )
+                }
+            },
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding),
+            ) {
+                when {
+                    isLoadingTranscript && !hasCanvasContent -> {
+                        TranscriptLoadingSkeleton(modifier = Modifier.fillMaxSize())
+                    }
+
+                    !hasCanvasContent && activeConversationId == null -> {
+                        EmptyChatHero(
+                            projects = projects,
+                            selectedProjectId = selectedProjectId,
+                            selectedProjectName = effectiveProjectName,
+                            selectedEngine = effectiveEngine,
+                            hostLabel = hostLabel,
+                            isPaired = isPaired,
+                            socketState = socketState,
+                            isOnline = isOnline,
+                            onSelectProject = onSelectProject,
+                            onEngineToggle = onEngineToggle,
+                            modifier = Modifier.fillMaxSize(),
+                        )
+                    }
+
+                    !hasCanvasContent -> {
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Text(
+                                text = "Send a message to continue this session.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                    }
+
+                    else -> {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .imeNestedScroll()
+                                .nestedScroll(userScrollDetector),
+                            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
+                            verticalArrangement = Arrangement.spacedBy(appearance.messageDensity.stepSpacingDp.dp),
+                        ) {
+                            items(
+                                items = displayItems,
+                                key = { it.stableKey },
+                                contentType = { it.contentType },
+                            ) { item ->
+                                when (item) {
+                                    is ChatDisplayItem.SingleStep -> {
+                                        val isStepStreaming = isTurnActive &&
+                                            streamingStep == null &&
+                                            item.step.stepIndex == steps.lastOrNull()?.stepIndex &&
+                                            item.step.role.equals("assistant", ignoreCase = true)
+                                        TranscriptStepItem(
+                                            step = item.step,
+                                            isStreaming = isStepStreaming,
+                                            modelLabelResolver = modelLabelLookup,
+                                            onOpenArtifact = onOpenArtifact,
+                                            onOpenFileLink = onOpenFileLink,
+                                        )
+                                    }
+
+                                    is ChatDisplayItem.ToolBatch -> {
+                                        ToolActivityGroupCard(
+                                            toolCalls = item.toolCalls,
+                                            groupKey = item.stableKey,
+                                        )
+                                    }
+                                }
+                            }
+
+                            items(
+                                items = pendingMessages,
+                                key = { "pending_${it.localId}" },
+                                contentType = { "pending_user" },
+                            ) { pending ->
+                                OptimisticUserMessageItem(
+                                    message = pending,
+                                    onRetry = { onRetryPendingMessage(pending.localId) },
+                                    onEdit = { onEditFailedMessage(pending.localId) },
+                                    onDismiss = { onDismissPendingMessage(pending.localId) },
+                                )
+                            }
+
+                            if (streamingStep != null) {
+                                item(
+                                    key = "live_streaming_step",
+                                    contentType = "streaming_assistant",
+                                ) {
+                                    TranscriptStepItem(
+                                        step = streamingStep,
+                                        isStreaming = true,
+                                        modelLabelResolver = modelLabelLookup,
+                                        onOpenArtifact = onOpenArtifact,
+                                        onOpenFileLink = onOpenFileLink,
+                                    )
+                                }
+                            } else if (showPendingThinkingIndicator) {
+                                item(
+                                    key = "pending_thinking_indicator",
+                                    contentType = "thinking_indicator",
+                                ) {
+                                    QuietThinkingIndicator()
+                                }
+                            }
+                        }
+
+                        AnimatedVisibility(
+                            visible = showScrollToBottom,
+                            enter = fadeIn() + scaleIn(initialScale = 0.85f),
+                            exit = fadeOut() + scaleOut(targetScale = 0.85f),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(end = 16.dp, bottom = 14.dp),
+                        ) {
+                            SmallFloatingActionButton(
+                                onClick = {
+                                    view.performPocketHaptic(HapticCue.TICK)
+                                    autoFollowPinned = true
+                                    coroutineScope.launch {
+                                        val total = listState.layoutInfo.totalItemsCount
+                                        if (total > 0) {
+                                            listState.animateScrollToItem(total - 1)
+                                        }
+                                    }
+                                },
+                                shape = CircleShape,
+                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                contentColor = MaterialTheme.colorScheme.onSurface,
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.KeyboardArrowDown,
+                                    contentDescription = "Scroll to bottom",
+                                )
+                            }
+                        }
                     }
                 }
             }
         }
-    }
     }
 
     if (showModelPicker) {
@@ -414,10 +677,87 @@ fun ChatScreen(
             models = models,
             selectedModelId = selectedModelId,
             effort = selectedEffort,
+            engine = effectiveEngine,
+            isRefreshingModels = isRefreshingModels,
+            onRefreshModels = onRefreshModels,
             onSelectModel = onSelectModel,
             onSelectEffort = onSelectEffort,
             onDismiss = { showModelPicker = false },
         )
+    }
+}
+
+@Composable
+private fun QuietThinkingIndicator() {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        PulsingDot(color = MaterialTheme.colorScheme.primary)
+        Text(
+            text = "Thinking…",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+    }
+}
+
+@Composable
+private fun TranscriptLoadingSkeleton(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "skeleton_shimmer")
+    val alpha by transition.animateFloat(
+        initialValue = 0.22f,
+        targetValue = 0.5f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 900),
+            repeatMode = RepeatMode.Reverse,
+        ),
+        label = "skeleton_alpha",
+    )
+    val placeholderColor = MaterialTheme.colorScheme.surfaceVariant
+
+    Column(
+        modifier = modifier.padding(horizontal = 16.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.spacedBy(18.dp),
+    ) {
+        Box(
+            modifier = Modifier
+                .align(Alignment.End)
+                .width(190.dp)
+                .height(38.dp)
+                .graphicsLayer { this.alpha = alpha }
+                .clip(RoundedCornerShape(16.dp))
+                .background(placeholderColor),
+        )
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.92f)
+                    .height(14.dp)
+                    .graphicsLayer { this.alpha = alpha }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(placeholderColor),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.76f)
+                    .height(14.dp)
+                    .graphicsLayer { this.alpha = alpha }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(placeholderColor),
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(0.58f)
+                    .height(14.dp)
+                    .graphicsLayer { this.alpha = alpha }
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(placeholderColor),
+            )
+        }
     }
 }
 
@@ -431,8 +771,8 @@ private fun LiveStatusStrip(
     val accentColor = if (awaitingDesktopInput) StatusWarning else StatusRunning
     val message = when {
         awaitingDesktopInput -> "Awaiting confirmation on Antigravity Desktop"
-        isCancelling -> "Cancelling turn on $hostLabel..."
-        else -> "Running on $hostLabel..."
+        isCancelling -> "Cancelling turn on $hostLabel…"
+        else -> "Running on $hostLabel…"
     }
 
     Surface(
@@ -473,7 +813,7 @@ private fun LiveStatusStrip(
             }
             IconButton(
                 onClick = onDismiss,
-                modifier = Modifier.size(28.dp),
+                modifier = Modifier.size(32.dp),
             ) {
                 Icon(
                     imageVector = Icons.Rounded.Close,
@@ -493,11 +833,23 @@ private fun EmptyChatHero(
     selectedProjectName: String,
     selectedEngine: EngineKind,
     hostLabel: String,
+    isPaired: Boolean,
+    socketState: SocketState,
+    isOnline: Boolean,
     onSelectProject: (String?) -> Unit,
     onEngineToggle: (EngineKind) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     var projectMenuExpanded by remember { mutableStateOf(false) }
+
+    val statusText = when {
+        !isPaired -> "Not paired · Open menu to connect host"
+        !isOnline -> "Offline · Waiting for network"
+        socketState == SocketState.CONNECTED -> "Connected to $hostLabel"
+        socketState == SocketState.CONNECTING -> "Connecting to $hostLabel…"
+        socketState == SocketState.AUTH_ERROR -> "Authentication failed · Re-pair required"
+        else -> "Disconnected from $hostLabel"
+    }
 
     Column(
         modifier = modifier.padding(horizontal = 24.dp),
@@ -518,9 +870,13 @@ private fun EmptyChatHero(
         )
         Spacer(modifier = Modifier.height(6.dp))
         Text(
-            text = "Connected to $hostLabel",
+            text = statusText,
             style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            color = if (socketState == SocketState.AUTH_ERROR) {
+                StatusError
+            } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+            },
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -584,6 +940,18 @@ private fun EmptyChatHero(
                 )
                 projects.forEach { project ->
                     DropdownMenuItem(
+                        leadingIcon = if (project.pinned || project.starred) {
+                            {
+                                Icon(
+                                    imageVector = if (project.pinned) Icons.Rounded.PushPin else Icons.Rounded.Star,
+                                    contentDescription = null,
+                                    tint = if (project.pinned) MaterialTheme.colorScheme.primary else StatusWarning,
+                                    modifier = Modifier.size(15.dp),
+                                )
+                            }
+                        } else {
+                            null
+                        },
                         text = {
                             Text(
                                 text = project.name,
@@ -670,7 +1038,7 @@ private fun EngineModePill(
 
 @Composable
 private fun PulsingDot(
-    color: androidx.compose.ui.graphics.Color,
+    color: Color,
     modifier: Modifier = Modifier,
 ) {
     val transition = rememberInfiniteTransition(label = "status_pulse")
@@ -686,7 +1054,7 @@ private fun PulsingDot(
     Box(
         modifier = modifier
             .size(7.dp)
-            .alpha(alpha)
+            .graphicsLayer { this.alpha = alpha }
             .clip(CircleShape)
             .background(color),
     )

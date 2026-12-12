@@ -19,8 +19,20 @@ import com.pocketagy.app.ui.theme.MessageDensity
 import com.pocketagy.app.ui.theme.ThemeMode
 import com.pocketagy.app.ui.theme.WallpaperKind
 import com.pocketagy.app.ui.theme.WallpaperPreset
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.shareIn
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(
     name = "pocket_agy_settings",
@@ -43,7 +55,12 @@ data class AppSettings(
  */
 class SettingsStore(private val context: Context) {
 
-    val settings: Flow<AppSettings> = context.settingsDataStore.data.map { prefs ->
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val _isHydrated = MutableStateFlow(false)
+    val isHydrated: StateFlow<Boolean> = _isHydrated.asStateFlow()
+
+    val settings: SharedFlow<AppSettings> = context.settingsDataStore.data.map { prefs ->
         val rawTheme = prefs[KEY_THEME_MODE]
         val themeMode = rawTheme?.let { name ->
             ThemeMode.entries.firstOrNull { it.name == name }
@@ -99,6 +116,21 @@ class SettingsStore(private val context: Context) {
             activeProfile = activeProfile,
         )
     }
+        .distinctUntilChanged()
+        .onEach { _isHydrated.value = true }
+        .flowOn(Dispatchers.IO)
+        .shareIn(
+            scope = scope,
+            started = SharingStarted.Eagerly,
+            replay = 1,
+        )
+
+    val cachedModelsJson: Flow<String?> = context.settingsDataStore.data
+        .map { prefs -> prefs[KEY_CACHED_MODELS_JSON] }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.IO)
+
+    fun currentSettingsOrNull(): AppSettings? = settings.replayCache.firstOrNull()
 
     suspend fun setThemeMode(mode: ThemeMode) {
         context.settingsDataStore.edit { prefs ->
@@ -197,6 +229,16 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun setCachedModelsJson(rawJson: String?) {
+        context.settingsDataStore.edit { prefs ->
+            if (rawJson.isNullOrBlank()) {
+                prefs.remove(KEY_CACHED_MODELS_JSON)
+            } else {
+                prefs[KEY_CACHED_MODELS_JSON] = rawJson
+            }
+        }
+    }
+
     private companion object {
         val KEY_THEME_MODE = stringPreferencesKey("theme_mode")
         val KEY_DYNAMIC_COLOR = booleanPreferencesKey("dynamic_color")
@@ -206,6 +248,7 @@ class SettingsStore(private val context: Context) {
         val KEY_LAN_URL = stringPreferencesKey("lan_url")
         val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
         val KEY_ACTIVE_PROFILE = stringPreferencesKey("active_profile")
+        val KEY_CACHED_MODELS_JSON = stringPreferencesKey("cached_models_json")
 
         // Appearance Studio keys
         val KEY_WALLPAPER_KIND = stringPreferencesKey("appearance_wallpaper_kind")

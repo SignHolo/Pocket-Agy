@@ -10,6 +10,9 @@ import com.pocketagy.app.core.model.WorkspaceFileContent
 import com.pocketagy.app.core.model.WorkspaceFileEntry
 import com.pocketagy.app.data.PocketAgyRepository
 import dagger.hilt.android.lifecycle.HiltViewModel
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -47,8 +50,15 @@ class Phase5ViewModel @Inject constructor(
     private val _uiState = MutableStateFlow(Phase5UiState())
     val uiState: StateFlow<Phase5UiState> = _uiState.asStateFlow()
 
+    private var automationsJob: Job? = null
+    private var pluginsJob: Job? = null
+    private var diffJob: Job? = null
+    private var filesJob: Job? = null
+    private var fileContentJob: Job? = null
+
     fun loadAutomations() {
-        viewModelScope.launch {
+        automationsJob?.cancel()
+        automationsJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingAutomations = true, automationsError = null) }
             repository.listAutomations().fold(
                 onSuccess = { items ->
@@ -101,27 +111,33 @@ class Phase5ViewModel @Inject constructor(
     }
 
     fun loadPluginsAndRuns() {
-        viewModelScope.launch {
+        pluginsJob?.cancel()
+        pluginsJob = viewModelScope.launch {
             _uiState.update { it.copy(isLoadingPlugins = true, pluginsError = null) }
-            val pluginsResult = repository.listPlugins()
-            val runsResult = repository.listCrowdControlRuns()
+            coroutineScope {
+                val pluginsDeferred = async { repository.listPlugins() }
+                val runsDeferred = async { repository.listCrowdControlRuns() }
+                val pluginsResult = pluginsDeferred.await()
+                val runsResult = runsDeferred.await()
 
-            val firstError = pluginsResult.exceptionOrNull()?.message
-                ?: runsResult.exceptionOrNull()?.message
+                val firstError = pluginsResult.exceptionOrNull()?.message
+                    ?: runsResult.exceptionOrNull()?.message
 
-            _uiState.update { state ->
-                state.copy(
-                    plugins = pluginsResult.getOrDefault(state.plugins),
-                    crowdControlRuns = runsResult.getOrDefault(state.crowdControlRuns),
-                    isLoadingPlugins = false,
-                    pluginsError = firstError,
-                )
+                _uiState.update { state ->
+                    state.copy(
+                        plugins = pluginsResult.getOrDefault(state.plugins),
+                        crowdControlRuns = runsResult.getOrDefault(state.crowdControlRuns),
+                        isLoadingPlugins = false,
+                        pluginsError = firstError,
+                    )
+                }
             }
         }
     }
 
     fun loadProjectDiff(projectId: String) {
-        viewModelScope.launch {
+        diffJob?.cancel()
+        diffJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isLoadingDiff = true,
@@ -151,7 +167,9 @@ class Phase5ViewModel @Inject constructor(
     }
 
     fun loadProjectFiles(projectId: String, path: String = "") {
-        viewModelScope.launch {
+        filesJob?.cancel()
+        fileContentJob?.cancel()
+        filesJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     filesProjectId = projectId,
@@ -159,6 +177,7 @@ class Phase5ViewModel @Inject constructor(
                     isLoadingFiles = true,
                     filesError = null,
                     openedFile = null,
+                    isLoadingFileContent = false,
                     fileContentError = null,
                 )
             }
@@ -186,14 +205,19 @@ class Phase5ViewModel @Inject constructor(
     }
 
     fun openProjectFile(projectId: String, path: String) {
-        viewModelScope.launch {
+        fileContentJob?.cancel()
+        fileContentJob = viewModelScope.launch {
+            val normalizedPath = path.replace('\\', '/').trimStart('/')
+            val parentDir = normalizedPath.substringBeforeLast('/', "")
             _uiState.update {
                 it.copy(
+                    filesProjectId = projectId,
+                    filesPath = if (it.filesProjectId == projectId) it.filesPath else parentDir,
                     isLoadingFileContent = true,
                     fileContentError = null,
                 )
             }
-            repository.readProjectFile(projectId, path).fold(
+            repository.readProjectFile(projectId, normalizedPath).fold(
                 onSuccess = { content ->
                     _uiState.update {
                         it.copy(
@@ -216,6 +240,7 @@ class Phase5ViewModel @Inject constructor(
     }
 
     fun closeProjectFile() {
+        fileContentJob?.cancel()
         _uiState.update {
             it.copy(
                 openedFile = null,
@@ -226,12 +251,15 @@ class Phase5ViewModel @Inject constructor(
     }
 
     fun clearDiffState() {
+        diffJob?.cancel()
         _uiState.update {
             it.copy(diffResponse = null, isLoadingDiff = false, diffError = null)
         }
     }
 
     fun clearFilesState() {
+        filesJob?.cancel()
+        fileContentJob?.cancel()
         _uiState.update {
             it.copy(
                 filesProjectId = null,

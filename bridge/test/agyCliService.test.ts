@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import {
   AgyCliService,
+  humanizeRawModelSlug,
+  parseAgyModelsOutput,
   type ExecFileImpl,
 } from "../src/services/agyCliService.js";
 
@@ -8,6 +10,7 @@ const SAMPLE_MODELS_OUTPUT = [
   "Fetching available models...",
   "gemini-4-hydrogen-high\tGemini 4 Hydrogen (High)",
   "gemini-4-carbon-high\tGemini 4 Carbon (High)",
+  "gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
   "claude-sonnet-5-5-high\tClaude Sonnet 5.5 (High)",
   "",
 ].join("\n");
@@ -56,7 +59,7 @@ const SAMPLE_USAGE_JSON = JSON.stringify({
 });
 
 describe("AgyCliService", () => {
-  it("parses agy models output, marks claude-* unavailable on ACP, and respects TTL + forceRefresh", async () => {
+  it("parses agy models output with family/effort/provider metadata, syncs all account models, and respects TTL + forceRefresh", async () => {
     let clock = 1_000;
     const execMock = vi.fn<ExecFileImpl>(async () => ({
       stdout: SAMPLE_MODELS_OUTPUT,
@@ -74,20 +77,38 @@ describe("AgyCliService", () => {
       {
         id: "gemini-4-hydrogen-high",
         displayName: "Gemini 4 Hydrogen (High)",
+        family: "Gemini 4 Hydrogen",
+        effort: "high",
+        provider: "Gemini",
         availableOnLiveAgy2: true,
         availableOnAcp: true,
       },
       {
         id: "gemini-4-carbon-high",
         displayName: "Gemini 4 Carbon (High)",
+        family: "Gemini 4 Carbon",
+        effort: "high",
+        provider: "Gemini",
+        availableOnLiveAgy2: true,
+        availableOnAcp: true,
+      },
+      {
+        id: "gemini-pro-orchestrator-neon",
+        displayName: "Orchestrator (Neon)",
+        family: "Orchestrator (Neon)",
+        effort: null,
+        provider: "Orchestrator",
         availableOnLiveAgy2: true,
         availableOnAcp: true,
       },
       {
         id: "claude-sonnet-5-5-high",
         displayName: "Claude Sonnet 5.5 (High)",
+        family: "Claude Sonnet 5.5",
+        effort: "high",
+        provider: "Claude",
         availableOnLiveAgy2: true,
-        availableOnAcp: false,
+        availableOnAcp: true,
       },
     ]);
     expect(execMock).toHaveBeenCalledTimes(1);
@@ -112,6 +133,27 @@ describe("AgyCliService", () => {
     clock += 60_001;
     await service.listModels();
     expect(execMock).toHaveBeenCalledTimes(3);
+  });
+
+  it("humanizes raw slug fallbacks and respects observed ACP availability sets", () => {
+    expect(humanizeRawModelSlug("gemini-4-neon-xhigh")).toBe("Gemini 4 Neon (XHigh)");
+    expect(humanizeRawModelSlug("claude-opus-5-5-medium")).toBe("Claude Opus 5.5 (Medium)");
+    expect(humanizeRawModelSlug("models/gpt-5-2-high")).toBe("GPT 5.2 (High)");
+
+    const parsed = parseAgyModelsOutput(
+      [
+        "custom-fast-low\tcustom-fast-low",
+        "gemini-4-neon-high\tGemini 4 Neon (High)",
+        "claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+      ].join("\n"),
+      new Set(["gemini-4-neon-high"]),
+    );
+
+    expect(parsed[0]?.displayName).toBe("Custom Fast (Low)");
+    expect(parsed[0]?.effort).toBe("low");
+    expect(parsed[0]?.availableOnAcp).toBe(false);
+    expect(parsed[1]?.availableOnAcp).toBe(true);
+    expect(parsed[2]?.availableOnAcp).toBe(false);
   });
 
   it("parses agy usage --json, converts epoch reset_time to null, and caches with TTL", async () => {

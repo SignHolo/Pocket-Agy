@@ -109,9 +109,41 @@ export class AcpNotFoundError extends Error {
   }
 }
 
+export interface AcpTurnSnapshot {
+  readonly text: string;
+  readonly thinking: string;
+  readonly toolCalls: readonly ToolCallItem[];
+}
+
+export interface AcpSessionRecoveryState {
+  readonly activeTurn: AcpTurnSnapshot | null;
+  readonly pendingPermissions: readonly {
+    readonly requestId: string;
+    readonly toolName: string;
+    readonly summary: string;
+    readonly commandOrPath: string | null;
+  }[];
+  readonly pendingElicitations: readonly {
+    readonly requestId: string;
+    readonly questions: readonly AcpElicitationQuestion[];
+  }[];
+}
+
+export interface AcpConversationsDelta {
+  readonly upserted: readonly ConversationSummary[];
+  readonly deletedIds: readonly string[];
+}
+
+const MAX_INLINE_IMAGE_BYTES = 6 * 1024 * 1024;
+const SESSION_NEW_TIMEOUT_MS = 30_000;
+
 interface PendingPermission {
+  readonly requestId: string;
   readonly conversationId: string;
   readonly rpcId: string | number;
+  readonly toolName: string;
+  readonly summary: string;
+  readonly commandOrPath: string | null;
   readonly optionIds: {
     readonly allowOnce?: string | undefined;
     readonly allowAlways?: string | undefined;
@@ -120,11 +152,14 @@ interface PendingPermission {
 }
 
 interface PendingElicitation {
+  readonly requestId: string;
   readonly conversationId: string;
   readonly rpcId: string | number;
+  readonly questions: readonly AcpElicitationQuestion[];
 }
 
 interface ActiveTurnAccumulator {
+  readonly turnId: number;
   text: string;
   thinking: string;
   readonly toolCalls: Map<string, ToolCallItem>;
@@ -134,6 +169,9 @@ interface AcpSessionRecord {
   summary: ConversationSummary;
   readonly steps: TranscriptStep[];
   activeTurn: ActiveTurnAccumulator | null;
+  nextTurnId: number;
+  lastModel: string | null;
+  lastEffort: string | null;
 }
 
 export interface AcpEngineOptions {
@@ -263,6 +301,10 @@ export class AcpEngine implements EngineAdapter {
   private readonly pendingPermissions = new Map<string, PendingPermission>();
   private readonly pendingElicitations = new Map<string, PendingElicitation>();
   private readonly listeners = new Set<(event: AcpBridgeEvent) => void>();
+  private readonly deltaListeners = new Set<(delta: AcpConversationsDelta) => void>();
+  private readonly observedAvailableModelIds = new Set<string>();
+  private readonly observedConfigModelValues = new Set<string>();
+  private readonly observedThoughtLevels = new Set<string>();
 
   public constructor(options: AcpEngineOptions = {}) {
     this.projectsDir = options.projectsDir;
@@ -275,16 +317,69 @@ export class AcpEngine implements EngineAdapter {
     this.client.setServerRequestHandler((id, method, params) => {
       this.handleServerRequest(id, method, params);
     });
+    this.client.setCloseHandler((err) => {
+      this.handleTransportClosed(err);
+    });
   }
 
   public isReady(): boolean {
     return true;
   }
 
+  public getObservedAvailableModelIds(): ReadonlySet<string> {
+    return this.observedAvailableModelIds;
+  }
+
   public onEvent(listener: (event: AcpBridgeEvent) => void): () => void {
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
+    };
+  }
+
+  public onConversationsDelta(
+    listener: (delta: AcpConversationsDelta) => void,
+  ): () => void {
+    this.deltaListeners.add(listener);
+    return () => {
+      this.deltaListeners.delete(listener);
+    };
+  }
+
+  public getRecoveryState(conversationId: string): AcpSessionRecoveryState {
+    const record = this.sessions.get(conversationId);
+    const activeTurn =
+      record?.activeTurn &&
+      (record.activeTurn.text.length > 0 ||
+        record.activeTurn.thinking.length > 0 ||
+        record.activeTurn.toolCalls.size > 0)
+        ? {
+            text: record.activeTurn.text,
+            thinking: record.activeTurn.thinking,
+            toolCalls: Array.from(record.activeTurn.toolCalls.values()),
+          }
+        : null;
+
+    const pendingPermissions = Array.from(this.pendingPermissions.values())
+      .filter((p) => p.conversationId === conversationId)
+      .map((p) => ({
+        requestId: p.requestId,
+        toolName: p.toolName,
+        summary: p.summary,
+        commandOrPath: p.commandOrPath,
+      }));
+
+    const pendingElicitations = Array.from(this.pendingElicitations.values())
+      .filter((e) => e.conversationId === conversationId)
+      .map((e) => ({
+        requestId: e.requestId,
+        questions: e.questions,
+      }));
+
+    return {
+      activeTurn,
+      pendingPermissions,
+      pendingElicitations,
     };
   }
 
@@ -351,18 +446,15 @@ export class AcpEngine implements EngineAdapter {
     const result = await this.client.request<Record<string, unknown>>(
       "session/new",
       newParams,
+      SESSION_NEW_TIMEOUT_MS,
     );
+    this.captureSessionCapabilities(result);
     const sessionId =
       asString(result?.sessionId) ??
       asString(result?.session_id) ??
       crypto.randomUUID();
 
-    if (input.model) {
-      await this.trySetConfigOption(sessionId, "model", input.model);
-    }
-    if (input.effort) {
-      await this.trySetConfigOption(sessionId, "thought_level", input.effort);
-    }
+    await this.syncSessionConfigOptions(sessionId, null, input.model, null, input.effort);
 
     const now = new Date().toISOString();
     const initialTitle =
@@ -389,7 +481,11 @@ export class AcpEngine implements EngineAdapter {
       summary,
       steps: [],
       activeTurn: null,
+      nextTurnId: 1,
+      lastModel: input.model ?? null,
+      lastEffort: input.effort ?? null,
     });
+    this.emitDelta({ upserted: [summary], deletedIds: [] });
 
     if (
       (input.prompt && input.prompt.trim().length > 0) ||
@@ -416,15 +512,24 @@ export class AcpEngine implements EngineAdapter {
       );
     }
 
+    await this.syncSessionConfigOptions(
+      input.conversationId,
+      record.lastModel,
+      input.model,
+      record.lastEffort,
+      input.effort,
+    );
     if (input.model) {
-      await this.trySetConfigOption(input.conversationId, "model", input.model);
+      record.lastModel = input.model;
     }
     if (input.effort) {
-      await this.trySetConfigOption(
-        input.conversationId,
-        "thought_level",
-        input.effort,
-      );
+      record.lastEffort = input.effort;
+    }
+
+    // If steering an active turn, flush any partial assistant work into a step before starting the new turn
+    if (record.activeTurn) {
+      this.finalizeTurnIntoStep(record, record.activeTurn, input.model, "CANCELLED");
+      record.activeTurn = null;
     }
 
     const now = new Date().toISOString();
@@ -440,7 +545,10 @@ export class AcpEngine implements EngineAdapter {
       toolCalls: [],
     };
     record.steps.push(userStep);
+    const turnId = record.nextTurnId;
+    record.nextTurnId += 1;
     record.activeTurn = {
+      turnId,
       text: "",
       thinking: "",
       toolCalls: new Map(),
@@ -458,13 +566,14 @@ export class AcpEngine implements EngineAdapter {
     });
     this.emitState(record);
 
-    const promptBlocks = await this.buildPromptBlocks(
+    // Build prompt blocks & run prompt turn asynchronously so POST /messages returns 202 immediately
+    void this.executePromptTurn(
+      input.conversationId,
+      turnId,
       input.content,
       input.attachments,
+      input.model,
     );
-
-    // Run prompt turn asynchronously so POST /messages returns 202 immediately while deltas stream
-    void this.executePromptTurn(input.conversationId, promptBlocks, input.model);
   }
 
   public async cancelTurn(conversationId: string): Promise<void> {
@@ -567,6 +676,7 @@ export class AcpEngine implements EngineAdapter {
       updatedAt: new Date().toISOString(),
     };
     this.emitState(record);
+    this.emitDelta({ upserted: [record.summary], deletedIds: [] });
     return record.summary;
   }
 
@@ -577,6 +687,8 @@ export class AcpEngine implements EngineAdapter {
       );
     }
     this.sessions.delete(conversationId);
+    this.clearPendingForConversation(conversationId);
+    this.emitDelta({ upserted: [], deletedIds: [conversationId] });
     try {
       await this.client.request("session/close", { sessionId: conversationId }, 5_000);
     } catch {
@@ -592,10 +704,13 @@ export class AcpEngine implements EngineAdapter {
 
   private async executePromptTurn(
     conversationId: string,
-    promptBlocks: readonly Record<string, unknown>[],
+    turnId: number,
+    content: string,
+    attachments: readonly AcpAttachmentInput[] | undefined,
     model: string | undefined,
   ): Promise<void> {
     try {
+      const promptBlocks = await this.buildPromptBlocks(content, attachments);
       await this.client.request(
         "session/prompt",
         {
@@ -606,7 +721,7 @@ export class AcpEngine implements EngineAdapter {
       );
     } catch (err) {
       const record = this.sessions.get(conversationId);
-      if (record && record.activeTurn) {
+      if (record && record.activeTurn && record.activeTurn.turnId === turnId) {
         const msg = err instanceof Error ? err.message : String(err);
         if (!record.activeTurn.text) {
           record.activeTurn.text = `Error: ${msg}`;
@@ -614,42 +729,94 @@ export class AcpEngine implements EngineAdapter {
       }
     } finally {
       const record = this.sessions.get(conversationId);
-      if (record) {
+      if (record && record.activeTurn && record.activeTurn.turnId === turnId) {
         const turn = record.activeTurn;
         record.activeTurn = null;
-        const now = new Date().toISOString();
-
-        if (
-          turn &&
-          (turn.text.length > 0 ||
-            turn.thinking.length > 0 ||
-            turn.toolCalls.size > 0)
-        ) {
-          const assistantStep: TranscriptStep = {
-            stepIndex: record.steps.length,
-            role: "assistant",
-            type: "PLANNER_RESPONSE",
-            status: "DONE",
-            createdAt: now,
-            model: model ?? null,
-            content: turn.text.length > 0 ? turn.text : null,
-            thinking: turn.thinking.length > 0 ? turn.thinking : null,
-            toolCalls: Array.from(turn.toolCalls.values()),
-          };
-          record.steps.push(assistantStep);
-          this.emit({
-            type: "transcript.step",
-            conversationId,
-            step: assistantStep,
-          });
-        }
+        this.finalizeTurnIntoStep(record, turn, model, "DONE");
 
         record.summary = {
           ...record.summary,
           runState: "RUN_STATE_IDLE",
-          updatedAt: now,
+          updatedAt: new Date().toISOString(),
         };
         this.emitState(record);
+      }
+    }
+  }
+
+  private finalizeTurnIntoStep(
+    record: AcpSessionRecord,
+    turn: ActiveTurnAccumulator,
+    model: string | undefined,
+    status: string,
+  ): void {
+    if (
+      turn.text.length === 0 &&
+      turn.thinking.length === 0 &&
+      turn.toolCalls.size === 0
+    ) {
+      return;
+    }
+    const now = new Date().toISOString();
+    const assistantStep: TranscriptStep = {
+      stepIndex: record.steps.length,
+      role: "assistant",
+      type: "PLANNER_RESPONSE",
+      status,
+      createdAt: now,
+      model: model ?? null,
+      content: turn.text.length > 0 ? turn.text : null,
+      thinking: turn.thinking.length > 0 ? turn.thinking : null,
+      toolCalls: Array.from(turn.toolCalls.values()),
+    };
+    record.steps.push(assistantStep);
+    this.emit({
+      type: "transcript.step",
+      conversationId: record.summary.id,
+      step: assistantStep,
+    });
+  }
+
+  private handleTransportClosed(error: Error): void {
+    this.pendingPermissions.clear();
+    this.pendingElicitations.clear();
+    const now = new Date().toISOString();
+    const updatedSummaries: ConversationSummary[] = [];
+    for (const record of this.sessions.values()) {
+      const wasActive =
+        record.activeTurn !== null || record.summary.runState !== "RUN_STATE_IDLE";
+      if (!wasActive) {
+        continue;
+      }
+      if (record.activeTurn) {
+        if (!record.activeTurn.text) {
+          record.activeTurn.text = `Error: ${error.message}`;
+        }
+        this.finalizeTurnIntoStep(record, record.activeTurn, record.lastModel ?? undefined, "ERROR");
+        record.activeTurn = null;
+      }
+      record.summary = {
+        ...record.summary,
+        runState: "RUN_STATE_IDLE",
+        updatedAt: now,
+      };
+      this.emitState(record);
+      updatedSummaries.push(record.summary);
+    }
+    if (updatedSummaries.length > 0) {
+      this.emitDelta({ upserted: updatedSummaries, deletedIds: [] });
+    }
+  }
+
+  private clearPendingForConversation(conversationId: string): void {
+    for (const [key, perm] of this.pendingPermissions) {
+      if (perm.conversationId === conversationId) {
+        this.pendingPermissions.delete(key);
+      }
+    }
+    for (const [key, elicit] of this.pendingElicitations) {
+      if (elicit.conversationId === conversationId) {
+        this.pendingElicitations.delete(key);
       }
     }
   }
@@ -686,7 +853,12 @@ export class AcpEngine implements EngineAdapter {
       const delta = extractTextBlock(update.content ?? update);
       if (delta && delta.length > 0) {
         if (!record.activeTurn) {
-          record.activeTurn = { text: "", thinking: "", toolCalls: new Map() };
+          record.activeTurn = {
+            turnId: record.nextTurnId++,
+            text: "",
+            thinking: "",
+            toolCalls: new Map(),
+          };
         }
         record.activeTurn.text += delta;
         this.emit({
@@ -703,7 +875,12 @@ export class AcpEngine implements EngineAdapter {
       const delta = extractTextBlock(update.content ?? update);
       if (delta && delta.length > 0) {
         if (!record.activeTurn) {
-          record.activeTurn = { text: "", thinking: "", toolCalls: new Map() };
+          record.activeTurn = {
+            turnId: record.nextTurnId++,
+            text: "",
+            thinking: "",
+            toolCalls: new Map(),
+          };
         }
         record.activeTurn.thinking += delta;
         this.emit({
@@ -741,7 +918,12 @@ export class AcpEngine implements EngineAdapter {
         null;
 
       if (!record.activeTurn) {
-        record.activeTurn = { text: "", thinking: "", toolCalls: new Map() };
+        record.activeTurn = {
+          turnId: record.nextTurnId++,
+          text: "",
+          thinking: "",
+          toolCalls: new Map(),
+        };
       }
       record.activeTurn.toolCalls.set(toolCallId, {
         id: toolCallId,
@@ -819,8 +1001,12 @@ export class AcpEngine implements EngineAdapter {
       }
 
       this.pendingPermissions.set(requestId, {
+        requestId,
         conversationId: sessionId,
         rpcId,
+        toolName,
+        summary,
+        commandOrPath,
         optionIds: { allowOnce, allowAlways, rejectOnce },
       });
 
@@ -839,8 +1025,10 @@ export class AcpEngine implements EngineAdapter {
       const requestId = crypto.randomUUID();
       const questions = parseElicitationQuestions(params);
       this.pendingElicitations.set(requestId, {
+        requestId,
         conversationId: sessionId,
         rpcId,
+        questions,
       });
       this.emit({
         type: "acp.elicitation_request",
@@ -883,13 +1071,16 @@ export class AcpEngine implements EngineAdapter {
     for (const item of attachments ?? []) {
       if (item.mimeType.toLowerCase().startsWith("image/")) {
         try {
-          const data = await fs.readFile(item.localPath);
-          blocks.push({
-            type: "image",
-            data: data.toString("base64"),
-            mimeType: item.mimeType,
-          });
-          continue;
+          const stat = await fs.stat(item.localPath);
+          if (stat.size <= MAX_INLINE_IMAGE_BYTES) {
+            const data = await fs.readFile(item.localPath);
+            blocks.push({
+              type: "image",
+              data: data.toString("base64"),
+              mimeType: item.mimeType,
+            });
+            continue;
+          }
         } catch {
           // Fall back to path reference if file could not be read
         }
@@ -903,6 +1094,119 @@ export class AcpEngine implements EngineAdapter {
         : content;
     blocks.unshift({ type: "text", text: fullText });
     return blocks;
+  }
+
+  private captureSessionCapabilities(result: Record<string, unknown> | undefined): void {
+    if (!result) {
+      return;
+    }
+    const modelsObj = asRecord(result.models);
+    const availableModels = Array.isArray(modelsObj?.availableModels)
+      ? modelsObj.availableModels
+      : [];
+    if (availableModels.length > 0) {
+      this.observedAvailableModelIds.clear();
+      for (const entry of availableModels) {
+        const rec = asRecord(entry);
+        const modelId = rec ? asString(rec.modelId) ?? asString(rec.id) : null;
+        if (modelId) {
+          this.observedAvailableModelIds.add(modelId);
+        }
+      }
+    }
+
+    const configOptions = Array.isArray(result.configOptions)
+      ? result.configOptions
+      : [];
+    for (const opt of configOptions) {
+      const rec = asRecord(opt);
+      if (!rec) continue;
+      const configId = asString(rec.id);
+      const values = Array.isArray(rec.options) ? rec.options : [];
+      if (configId === "model" && values.length > 0) {
+        this.observedConfigModelValues.clear();
+        for (const item of values) {
+          const itemRec = asRecord(item);
+          const val = itemRec ? asString(itemRec.value) : null;
+          if (val) {
+            this.observedConfigModelValues.add(val);
+          }
+        }
+      } else if (configId === "thought_level" && values.length > 0) {
+        this.observedThoughtLevels.clear();
+        for (const item of values) {
+          const itemRec = asRecord(item);
+          const val = itemRec ? asString(itemRec.value) : null;
+          if (val) {
+            this.observedThoughtLevels.add(val);
+          }
+        }
+      }
+    }
+  }
+
+  private resolveAcpModelAndEffort(
+    model: string | undefined,
+    effort: string | undefined,
+  ): { configModel: string | undefined; configEffort: string | undefined } {
+    let configModel = model;
+    let configEffort = effort;
+
+    if (model) {
+      const suffixMatch = /^(.*)-(low|medium|high|xhigh|max)$/i.exec(model);
+      if (suffixMatch && suffixMatch[1] && suffixMatch[2]) {
+        const stem = suffixMatch[1];
+        const embeddedEffort = suffixMatch[2].toLowerCase();
+        // When ACP exposes base family IDs in configOptions (e.g. `gemini-4-neon`),
+        // split variant IDs cleanly into base model + thought_level.
+        if (
+          this.observedConfigModelValues.has(stem) &&
+          !this.observedConfigModelValues.has(model)
+        ) {
+          configModel = stem;
+          if (!configEffort) {
+            configEffort = embeddedEffort;
+          }
+        }
+      }
+    }
+
+    if (
+      configEffort === "max" &&
+      this.observedThoughtLevels.size > 0 &&
+      !this.observedThoughtLevels.has("max") &&
+      this.observedThoughtLevels.has("xhigh")
+    ) {
+      configEffort = "xhigh";
+    }
+
+    return { configModel, configEffort };
+  }
+
+  private async syncSessionConfigOptions(
+    sessionId: string,
+    prevModel: string | null,
+    nextModel: string | undefined,
+    prevEffort: string | null,
+    nextEffort: string | undefined,
+  ): Promise<void> {
+    const resolved = this.resolveAcpModelAndEffort(nextModel, nextEffort);
+    const prevResolved = this.resolveAcpModelAndEffort(
+      prevModel ?? undefined,
+      prevEffort ?? undefined,
+    );
+    const ops: Promise<void>[] = [];
+    if (resolved.configModel && resolved.configModel !== prevResolved.configModel) {
+      ops.push(this.trySetConfigOption(sessionId, "model", resolved.configModel));
+    }
+    if (resolved.configEffort && resolved.configEffort !== prevResolved.configEffort) {
+      ops.push(
+        this.trySetConfigOption(sessionId, "thought_level", resolved.configEffort),
+      );
+    }
+    if (ops.length > 0) {
+      await Promise.all(ops);
+    }
   }
 
   private async trySetConfigOption(
@@ -930,6 +1234,19 @@ export class AcpEngine implements EngineAdapter {
       awaitingDesktopInput: false,
       updatedAt: record.summary.updatedAt,
     });
+  }
+
+  private emitDelta(delta: AcpConversationsDelta): void {
+    if (delta.upserted.length === 0 && delta.deletedIds.length === 0) {
+      return;
+    }
+    for (const listener of this.deltaListeners) {
+      try {
+        listener(delta);
+      } catch {
+        // Isolate subscriber errors
+      }
+    }
   }
 
   private emit(event: AcpBridgeEvent): void {

@@ -68,12 +68,16 @@ export type GitExecRunner = (
   cwd: string,
 ) => Promise<string>;
 
+const GIT_COMMAND_TIMEOUT_MS = 15_000;
+const MAX_PER_FILE_DIFF_CHARS = 128 * 1024;
+
 const defaultGitRunner: GitExecRunner = async (args, cwd) => {
-  const { stdout } = await execFileAsync("git", [...args], {
+  const { stdout } = await execFileAsync("git", ["-c", "core.quotepath=false", ...args], {
     cwd,
     shell: false,
     windowsHide: true,
-    maxBuffer: 8 * 1024 * 1024,
+    timeout: GIT_COMMAND_TIMEOUT_MS,
+    maxBuffer: 12 * 1024 * 1024,
   });
   return stdout;
 };
@@ -135,32 +139,36 @@ export async function listProjectFiles(
   }
 
   const entries = await fs.readdir(targetDir, { withFileTypes: true });
-  const results: WorkspaceFileEntry[] = [];
-
-  for (const entry of entries) {
+  const filtered = entries.filter((entry) => {
     if (SKIPPED_DIR_NAMES.has(entry.name)) {
-      continue;
+      return false;
     }
     if (!entry.isDirectory() && isSensitiveFileName(entry.name)) {
-      continue;
+      return false;
     }
-    const fullPath = path.join(targetDir, entry.name);
-    const relPath = path.relative(projectRoot, fullPath).replace(/\\/g, "/");
-    let sizeBytes = 0;
-    if (entry.isFile()) {
-      try {
-        sizeBytes = (await fs.stat(fullPath)).size;
-      } catch {
-        sizeBytes = 0;
+    return true;
+  });
+
+  const results = await Promise.all(
+    filtered.map(async (entry): Promise<WorkspaceFileEntry> => {
+      const fullPath = path.join(targetDir, entry.name);
+      const relPath = path.relative(projectRoot, fullPath).replace(/\\/g, "/");
+      let sizeBytes = 0;
+      if (entry.isFile()) {
+        try {
+          sizeBytes = (await fs.stat(fullPath)).size;
+        } catch {
+          sizeBytes = 0;
+        }
       }
-    }
-    results.push({
-      name: entry.name,
-      relativePath: relPath,
-      isDirectory: entry.isDirectory(),
-      sizeBytes,
-    });
-  }
+      return {
+        name: entry.name,
+        relativePath: relPath,
+        isDirectory: entry.isDirectory(),
+        sizeBytes,
+      };
+    }),
+  );
 
   return results.sort((a, b) => {
     if (a.isDirectory !== b.isDirectory) {
@@ -204,6 +212,21 @@ export async function readProjectFile(
   };
 }
 
+function unquoteGitPath(raw: string): string {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"') && trimmed.length >= 2) {
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (typeof parsed === "string") {
+        return parsed;
+      }
+    } catch {
+      return trimmed.slice(1, -1);
+    }
+  }
+  return trimmed;
+}
+
 function splitUnifiedDiffByFile(rawDiff: string): Map<string, string> {
   const map = new Map<string, string>();
   if (!rawDiff.trim()) {
@@ -211,9 +234,26 @@ function splitUnifiedDiffByFile(rawDiff: string): Map<string, string> {
   }
   const chunks = rawDiff.split(/^diff --git /m).filter((c) => c.trim().length > 0);
   for (const chunk of chunks) {
-    const fullChunk = `diff --git ${chunk}`.trimEnd();
-    const headerMatch = chunk.match(/^a\/(.+?) b\/(.+?)(?:\r?\n|$)/);
-    const filePath = headerMatch?.[2]?.trim() ?? headerMatch?.[1]?.trim();
+    const rawFull = `diff --git ${chunk}`.trimEnd();
+    const fullChunk =
+      rawFull.length > MAX_PER_FILE_DIFF_CHARS
+        ? `${rawFull.slice(0, MAX_PER_FILE_DIFF_CHARS)}\n... [diff truncated at 128 KB]`
+        : rawFull;
+
+    // Prefer `+++ b/<path>` line (handles spaces in filenames reliably), falling back to header line
+    const plusLineMatch = /^\+\+\+ (?:"?b\/(.+?)"?)(?:\r?\n|$)/m.exec(chunk);
+    const minusLineMatch = /^--- (?:"?a\/(.+?)"?)(?:\r?\n|$)/m.exec(chunk);
+    const headerMatch = /^"?a\/(.+?)"? "?b\/(.+?)"?(?:\r?\n|$)/.exec(chunk);
+    const candidate =
+      (plusLineMatch?.[1] && plusLineMatch[1] !== "/dev/null"
+        ? plusLineMatch[1]
+        : undefined) ??
+      (minusLineMatch?.[1] && minusLineMatch[1] !== "/dev/null"
+        ? minusLineMatch[1]
+        : undefined) ??
+      headerMatch?.[2] ??
+      headerMatch?.[1];
+    const filePath = candidate ? unquoteGitPath(candidate) : "";
     if (filePath) {
       map.set(filePath, fullChunk);
     }
@@ -237,28 +277,33 @@ export async function getProjectDiff(
   projectRoot: string,
   gitRunner: GitExecRunner = defaultGitRunner,
 ): Promise<ProjectDiffResponse> {
-  let branch: string | null = null;
-  try {
-    const rawBranch = (await gitRunner(["rev-parse", "--abbrev-ref", "HEAD"], projectRoot)).trim();
-    branch = rawBranch || null;
-  } catch {
+  const [branchResult, statusResult, diffResult] = await Promise.all([
+    gitRunner(["rev-parse", "--abbrev-ref", "HEAD"], projectRoot)
+      .then((raw) => ({ ok: true as const, value: raw.trim() || null }))
+      .catch(() => ({ ok: false as const, value: null })),
+    gitRunner(["status", "--porcelain"], projectRoot).catch(() => ""),
+    gitRunner(["diff", "HEAD"], projectRoot).catch(() =>
+      gitRunner(["diff"], projectRoot).catch(() => ""),
+    ),
+  ]);
+
+  if (!branchResult.ok) {
     return { projectId, branch: null, files: [] };
   }
 
-  const statusOut = await gitRunner(["status", "--porcelain"], projectRoot);
-  const diffOut = await gitRunner(["diff", "HEAD"], projectRoot).catch(() =>
-    gitRunner(["diff"], projectRoot).catch(() => ""),
-  );
-  const diffByPath = splitUnifiedDiffByFile(diffOut);
+  const branch = branchResult.value;
+  const statusOut = statusResult;
+  const diffByPath = splitUnifiedDiffByFile(diffResult);
 
   const files: GitDiffFile[] = [];
   for (const line of statusOut.split(/\r?\n/)) {
     if (line.length < 4) continue;
     const statusCode = line.slice(0, 2).trim() || "M";
     const rawPath = line.slice(3).trim();
-    const filePath = rawPath.includes(" -> ")
+    const extractedPath = rawPath.includes(" -> ")
       ? rawPath.split(" -> ").pop()!.trim()
       : rawPath;
+    const filePath = unquoteGitPath(extractedPath);
     if (!filePath || isSensitiveFileName(path.basename(filePath))) {
       continue;
     }

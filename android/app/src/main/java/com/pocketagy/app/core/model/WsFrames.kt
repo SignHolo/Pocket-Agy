@@ -1,16 +1,15 @@
 package com.pocketagy.app.core.model
 
 import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonNull
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.builtins.ListSerializer
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
@@ -24,6 +23,22 @@ sealed class ServerFrame {
 
     data class Pong(
         val ts: Long,
+    ) : ServerFrame()
+
+    data class SubscribeAckFrame(
+        val conversationId: String,
+        val lastSeq: Long,
+        val replayed: Int,
+        val truncated: Boolean,
+    ) : ServerFrame()
+
+    data class ConversationsDeltaFrame(
+        val upserted: List<ConversationSummary>,
+        val deletedIds: List<String>,
+    ) : ServerFrame()
+
+    data class ProjectsUpdatedFrame(
+        val projects: List<ProjectItem>,
     ) : ServerFrame()
 
     data class TranscriptStepFrame(
@@ -60,6 +75,15 @@ sealed class ServerFrame {
         val status: String,
         val summary: String? = null,
         val diffPreview: String? = null,
+    ) : ServerFrame()
+
+    data class AcpTurnSnapshotFrame(
+        val seq: Long,
+        val conversationId: String,
+        val turnId: Long,
+        val text: String,
+        val thinking: String,
+        val toolCalls: List<ToolCallItem>,
     ) : ServerFrame()
 
     data class AcpPermissionRequestFrame(
@@ -104,6 +128,36 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
             "pong" -> ServerFrame.Pong(
                 ts = obj.longOrNull("ts") ?: 0L,
             )
+
+            "subscribe.ack" -> {
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                ServerFrame.SubscribeAckFrame(
+                    conversationId = conversationId,
+                    lastSeq = obj.longOrNull("latestSeq") ?: obj.longOrNull("lastSeq") ?: 0L,
+                    replayed = obj.intOrNull("replayedCount") ?: obj.intOrNull("replayed") ?: 0,
+                    truncated = obj.booleanOrNull("resyncRequired") ?: obj.booleanOrNull("truncated") ?: false,
+                )
+            }
+
+            "conversations.delta" -> {
+                val upserted = obj["upserted"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(ConversationSummary.serializer()), el)
+                }.orEmpty()
+                val deletedIds = obj["deletedIds"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(String.serializer()), el)
+                }.orEmpty()
+                ServerFrame.ConversationsDeltaFrame(
+                    upserted = upserted,
+                    deletedIds = deletedIds,
+                )
+            }
+
+            "projects.updated" -> {
+                val projects = obj["projects"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(ProjectItem.serializer()), el)
+                }.orEmpty()
+                ServerFrame.ProjectsUpdatedFrame(projects = projects)
+            }
 
             "transcript.step" -> {
                 val seq = obj.longOrNull("seq") ?: return null
@@ -165,6 +219,22 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
                     status = status,
                     summary = obj.stringOrNull("summary"),
                     diffPreview = obj.stringOrNull("diffPreview"),
+                )
+            }
+
+            "acp.turn_snapshot" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val toolCalls = obj["toolCalls"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(ToolCallItem.serializer()), el)
+                }.orEmpty()
+                ServerFrame.AcpTurnSnapshotFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    turnId = obj.longOrNull("turnId") ?: 0L,
+                    text = obj.stringOrNull("text") ?: "",
+                    thinking = obj.stringOrNull("thinking") ?: "",
+                    toolCalls = toolCalls,
                 )
             }
 
@@ -232,6 +302,14 @@ fun encodeUnsubscribe(conversationId: String): String = buildJsonObject {
     put("conversationId", conversationId)
 }.toString()
 
+fun encodeSubscribeGlobal(): String = buildJsonObject {
+    put("type", "subscribe_global")
+}.toString()
+
+fun encodeUnsubscribeGlobal(): String = buildJsonObject {
+    put("type", "unsubscribe_global")
+}.toString()
+
 fun encodePing(ts: Long): String = buildJsonObject {
     put("type", "ping")
     put("ts", ts)
@@ -247,6 +325,12 @@ private fun JsonObject.longOrNull(key: String): Long? {
     val element = this[key] ?: return null
     if (element is JsonNull) return null
     return (element as? JsonPrimitive)?.longOrNull
+}
+
+private fun JsonObject.intOrNull(key: String): Int? {
+    val element = this[key] ?: return null
+    if (element is JsonNull) return null
+    return (element as? JsonPrimitive)?.intOrNull
 }
 
 private fun JsonObject.booleanOrNull(key: String): Boolean? {

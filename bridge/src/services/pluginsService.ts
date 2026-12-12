@@ -105,51 +105,86 @@ export async function listCrowdControlRuns(
   projectsDir: string,
 ): Promise<CrowdControlRunItem[]> {
   const projects = await loadProjects(projectsDir);
-  const runs: CrowdControlRunItem[] = [];
-  const seenRunIds = new Set<string>();
-
-  for (const project of projects) {
-    for (const folder of project.folders) {
-      const runsDir = path.join(folder, ".crowd-control", "runs");
-      let runEntries;
-      try {
-        runEntries = await fs.readdir(runsDir, { withFileTypes: true });
-      } catch {
-        continue;
-      }
-
-      for (const entry of runEntries) {
-        if (!entry.isDirectory() || entry.name.startsWith(".")) {
-          continue;
-        }
-        const runId = entry.name;
-        if (seenRunIds.has(runId)) {
-          continue;
-        }
-        const dashboardPath = path.join(runsDir, runId, "dashboard.md");
-        try {
-          const stat = await fs.stat(dashboardPath);
-          if (!stat.isFile() || stat.size > MAX_DASHBOARD_BYTES) {
-            continue;
-          }
-          const content = await fs.readFile(dashboardPath, "utf8");
-          seenRunIds.add(runId);
-          runs.push({
-            runId,
-            projectId: project.id,
-            projectName: project.name,
-            status: extractStatusFromDashboard(content),
-            updatedAt: stat.mtime.toISOString(),
-            summaryMarkdown: content.trim(),
-          });
-        } catch {
-          // Skip missing/unreadable dashboards
-        }
-      }
-    }
+  interface CandidateRun {
+    readonly runId: string;
+    readonly projectId: string;
+    readonly projectName: string;
+    readonly dashboardPath: string;
+    readonly mtimeMs: number;
+    readonly updatedAt: string;
   }
 
-  return runs
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+  const candidates: CandidateRun[] = [];
+  const seenRunIds = new Set<string>();
+
+  await Promise.all(
+    projects.map(async (project) => {
+      await Promise.all(
+        project.folders.map(async (folder) => {
+          const runsDir = path.join(folder, ".crowd-control", "runs");
+          let runEntries;
+          try {
+            runEntries = await fs.readdir(runsDir, { withFileTypes: true });
+          } catch {
+            return;
+          }
+
+          await Promise.all(
+            runEntries.map(async (entry) => {
+              if (!entry.isDirectory() || entry.name.startsWith(".")) {
+                return;
+              }
+              const runId = entry.name;
+              const dashboardPath = path.join(runsDir, runId, "dashboard.md");
+              try {
+                const stat = await fs.stat(dashboardPath);
+                if (!stat.isFile() || stat.size > MAX_DASHBOARD_BYTES) {
+                  return;
+                }
+                if (seenRunIds.has(runId)) {
+                  return;
+                }
+                seenRunIds.add(runId);
+                candidates.push({
+                  runId,
+                  projectId: project.id,
+                  projectName: project.name,
+                  dashboardPath,
+                  mtimeMs: stat.mtimeMs,
+                  updatedAt: stat.mtime.toISOString(),
+                });
+              } catch {
+                // Skip missing/unreadable dashboards
+              }
+            }),
+          );
+        }),
+      );
+    }),
+  );
+
+  // Only read the top MAX_RUNS newest dashboards instead of reading all historical runs
+  const topCandidates = candidates
+    .sort((a, b) => b.mtimeMs - a.mtimeMs || b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, MAX_RUNS);
+
+  const loaded = await Promise.all(
+    topCandidates.map(async (c): Promise<CrowdControlRunItem | null> => {
+      try {
+        const content = await fs.readFile(c.dashboardPath, "utf8");
+        return {
+          runId: c.runId,
+          projectId: c.projectId,
+          projectName: c.projectName,
+          status: extractStatusFromDashboard(content),
+          updatedAt: c.updatedAt,
+          summaryMarkdown: content.trim(),
+        };
+      } catch {
+        return null;
+      }
+    }),
+  );
+
+  return loaded.filter((item): item is CrowdControlRunItem => item !== null);
 }

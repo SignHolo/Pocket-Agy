@@ -65,6 +65,7 @@ export class PairingManager {
   private activeChallenge: PairingChallenge | null = null;
   private readonly devicesByHash = new Map<string, PairedDevice>();
   private writeQueue: Promise<void> = Promise.resolve();
+  private lastSeenPersistedAtMs = 0;
 
   public constructor(optionsOrPinTtlMs?: number | PairingManagerOptions) {
     if (typeof optionsOrPinTtlMs === "number") {
@@ -129,6 +130,10 @@ export class PairingManager {
 
     this.writeQueue = nextWrite.catch(() => undefined);
     await nextWrite;
+  }
+
+  public async flush(): Promise<void> {
+    await this.writeQueue;
   }
 
   public getOrCreateChallenge(nowMs: number = Date.now()): PairingChallenge {
@@ -208,6 +213,10 @@ export class PairingManager {
       return null;
     }
     device.lastSeenAt = new Date(nowMs).toISOString();
+    if (this.storageFilePath && nowMs - this.lastSeenPersistedAtMs >= 5 * 60_000) {
+      this.lastSeenPersistedAtMs = nowMs;
+      void this.save().catch(() => undefined);
+    }
     return device;
   }
 

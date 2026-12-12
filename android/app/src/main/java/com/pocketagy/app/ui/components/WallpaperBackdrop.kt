@@ -102,8 +102,10 @@ fun WallpaperBackdrop(
                         modifier = imageModifier,
                     )
                 } else {
+                    val resKey = WallpaperStorage.resourceCacheKey(resId, fallbackBlurRadius)
+                    val initialCached = remember(resKey) { WallpaperStorage.getCachedBitmap(resKey) }
                     val blurredBitmap by produceState<Bitmap?>(
-                        initialValue = null,
+                        initialValue = initialCached,
                         key1 = resId,
                         key2 = fallbackBlurRadius,
                     ) {
@@ -113,10 +115,10 @@ fun WallpaperBackdrop(
                             blurRadius = fallbackBlurRadius,
                         )
                     }
-                    val bmp = blurredBitmap
-                    if (bmp != null) {
+                    val imageBitmap = remember(blurredBitmap) { blurredBitmap?.asImageBitmap() }
+                    if (imageBitmap != null) {
                         Image(
-                            bitmap = bmp.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             colorFilter = brightnessFilter,
@@ -137,8 +139,10 @@ fun WallpaperBackdrop(
             WallpaperKind.CUSTOM_PHOTO -> {
                 val path = appearance.customWallpaperPath
                 if (!path.isNullOrBlank()) {
+                    val fileKey = WallpaperStorage.fileCacheKey(path = path, fallbackBlurRadius = fallbackBlurRadius)
+                    val initialCached = remember(fileKey) { WallpaperStorage.getCachedBitmap(fileKey) }
                     val bitmap by produceState<Bitmap?>(
-                        initialValue = null,
+                        initialValue = initialCached,
                         key1 = path,
                         key2 = fallbackBlurRadius,
                     ) {
@@ -147,9 +151,10 @@ fun WallpaperBackdrop(
                             fallbackBlurRadius = fallbackBlurRadius,
                         )
                     }
-                    bitmap?.let { loaded ->
+                    val imageBitmap = remember(bitmap) { bitmap?.asImageBitmap() }
+                    if (imageBitmap != null) {
                         Image(
-                            bitmap = loaded.asImageBitmap(),
+                            bitmap = imageBitmap,
                             contentDescription = null,
                             contentScale = ContentScale.Crop,
                             colorFilter = brightnessFilter,
@@ -161,21 +166,22 @@ fun WallpaperBackdrop(
         }
 
         // Subtle readability gradient scrim tailored to dark vs light theme
-        val topAlpha = if (isDarkTheme) 0.28f else 0.22f
-        val midAlpha = if (isDarkTheme) 0.16f else 0.14f
-        val bottomAlpha = if (isDarkTheme) 0.34f else 0.28f
-        val scrimBase = if (isDarkTheme) Color.Black else Color.White
+        val scrimBrush = remember(isDarkTheme) {
+            val topAlpha = if (isDarkTheme) 0.28f else 0.22f
+            val midAlpha = if (isDarkTheme) 0.16f else 0.14f
+            val bottomAlpha = if (isDarkTheme) 0.34f else 0.28f
+            val scrimBase = if (isDarkTheme) Color.Black else Color.White
+            Brush.verticalGradient(
+                0f to scrimBase.copy(alpha = topAlpha),
+                0.45f to scrimBase.copy(alpha = midAlpha),
+                1f to scrimBase.copy(alpha = bottomAlpha),
+            )
+        }
 
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0f to scrimBase.copy(alpha = topAlpha),
-                        0.45f to scrimBase.copy(alpha = midAlpha),
-                        1f to scrimBase.copy(alpha = bottomAlpha),
-                    ),
-                ),
+                .background(scrimBrush),
         )
     }
 }

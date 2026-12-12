@@ -5,7 +5,9 @@ import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.decodeServerFrame
 import com.pocketagy.app.core.model.encodePing
 import com.pocketagy.app.core.model.encodeSubscribe
+import com.pocketagy.app.core.model.encodeSubscribeGlobal
 import com.pocketagy.app.core.model.encodeUnsubscribe
+import com.pocketagy.app.core.model.encodeUnsubscribeGlobal
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonObject
@@ -137,5 +139,80 @@ class WsFramesTest {
         val ping = json.parseToJsonElement(encodePing(987654321L)).jsonObject
         assertEquals("ping", ping["type"]?.jsonPrimitive?.content)
         assertEquals(987654321L, ping["ts"]?.jsonPrimitive?.long)
+
+        val subGlobal = json.parseToJsonElement(encodeSubscribeGlobal()).jsonObject
+        assertEquals("subscribe_global", subGlobal["type"]?.jsonPrimitive?.content)
+
+        val unsubGlobal = json.parseToJsonElement(encodeUnsubscribeGlobal()).jsonObject
+        assertEquals("unsubscribe_global", unsubGlobal["type"]?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun decodesSyncAckGlobalDeltasAndAcpTurnSnapshotFrames() {
+        val ack = decodeServerFrame(
+            json,
+            """{"type":"subscribe.ack","conversationId":"conv-1","latestSeq":42,"latestStepIndex":7,"replayedCount":3,"resyncRequired":true}""",
+        ) as ServerFrame.SubscribeAckFrame
+        assertEquals("conv-1", ack.conversationId)
+        assertEquals(42L, ack.lastSeq)
+        assertEquals(3, ack.replayed)
+        assertTrue(ack.truncated)
+
+        val legacyAck = decodeServerFrame(
+            json,
+            """{"type":"subscribe.ack","conversationId":"conv-2","lastSeq":9,"replayed":1,"truncated":false}""",
+        ) as ServerFrame.SubscribeAckFrame
+        assertEquals(9L, legacyAck.lastSeq)
+        assertEquals(1, legacyAck.replayed)
+        assertFalse(legacyAck.truncated)
+
+        val delta = decodeServerFrame(
+            json,
+            """
+            {
+              "type": "conversations.delta",
+              "upserted": [
+                {
+                  "id": "conv-99",
+                  "engine": "live_agy2",
+                  "title": "Desktop Chat",
+                  "runState": "RUN_STATE_RUNNING",
+                  "updatedAt": "2026-12-12T08:00:00Z"
+                }
+              ],
+              "deletedIds": ["conv-old"]
+            }
+            """.trimIndent(),
+        ) as ServerFrame.ConversationsDeltaFrame
+        assertEquals(1, delta.upserted.size)
+        assertEquals("Desktop Chat", delta.upserted[0].title)
+        assertEquals(listOf("conv-old"), delta.deletedIds)
+
+        val projects = decodeServerFrame(
+            json,
+            """{"type":"projects.updated","projects":[{"id":"p1","name":"Pocket Agy","folders":["/repo"]}]}""",
+        ) as ServerFrame.ProjectsUpdatedFrame
+        assertEquals(1, projects.projects.size)
+        assertEquals("Pocket Agy", projects.projects[0].name)
+
+        val snapshot = decodeServerFrame(
+            json,
+            """
+            {
+              "type": "acp.turn_snapshot",
+              "seq": 14,
+              "conversationId": "acp-1",
+              "turnId": 2,
+              "text": "Partial answer",
+              "thinking": "Reasoning so far",
+              "toolCalls": [{"id":"tc1","name":"read_file","status":"done"}]
+            }
+            """.trimIndent(),
+        ) as ServerFrame.AcpTurnSnapshotFrame
+        assertEquals(14L, snapshot.seq)
+        assertEquals(2L, snapshot.turnId)
+        assertEquals("Partial answer", snapshot.text)
+        assertEquals("Reasoning so far", snapshot.thinking)
+        assertEquals(1, snapshot.toolCalls.size)
     }
 }

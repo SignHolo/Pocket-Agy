@@ -30,6 +30,7 @@ export interface ConversationServiceClientOptions {
   readonly csrfToken: string;
   readonly fetchImpl?: typeof fetch;
   readonly timeoutMs?: number;
+  readonly listTimeoutMs?: number;
 }
 
 export interface ListConversationsInput {
@@ -205,6 +206,7 @@ export class ConversationServiceClient {
   private readonly csrfToken: string;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
+  private readonly listTimeoutMs: number;
 
   public constructor(options: ConversationServiceClientOptions) {
     if (!options.lsAddress.trim()) {
@@ -216,7 +218,8 @@ export class ConversationServiceClient {
     this.baseUrl = buildBaseUrl(options.lsAddress);
     this.csrfToken = options.csrfToken;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.timeoutMs = options.timeoutMs ?? 90_000;
+    this.timeoutMs = options.timeoutMs ?? 15_000;
+    this.listTimeoutMs = options.listTimeoutMs ?? options.timeoutMs ?? 45_000;
   }
 
   public async listConversations(
@@ -353,8 +356,14 @@ export class ConversationServiceClient {
     payload: Record<string, unknown>,
   ): Promise<TResponse> {
     const url = `${this.baseUrl}/product.v1.ConversationService/${method}`;
+    const effectiveTimeoutMs =
+      method === "ListConversations" ? this.listTimeoutMs : this.timeoutMs;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, effectiveTimeoutMs);
 
     try {
       const response = await this.fetchImpl(url, {
@@ -415,6 +424,17 @@ export class ConversationServiceClient {
     } catch (err) {
       if (err instanceof ConversationServiceError) {
         throw err;
+      }
+      if (timedOut) {
+        throw new ConversationServiceError(
+          method,
+          `ConversationService.${method} timed out after ${effectiveTimeoutMs}ms.`,
+          {
+            statusCode: 504,
+            code: "deadline_exceeded",
+            cause: err,
+          },
+        );
       }
       const rawMessage = err instanceof Error ? err.message : String(err);
       const safeMessage = redactSecret(rawMessage, this.csrfToken);

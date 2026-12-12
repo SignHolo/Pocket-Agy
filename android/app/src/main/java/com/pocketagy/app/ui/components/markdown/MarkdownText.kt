@@ -32,6 +32,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,6 +70,7 @@ fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.onBackground,
+    onOpenFileLink: ((String) -> Unit)? = null,
 ) {
     val appearance = LocalAppearanceConfig.current
     val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
@@ -86,256 +88,276 @@ fun MarkdownText(
         modifier = modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(blockSpacing),
     ) {
-        blocks.forEach { block ->
-            when (block) {
-                is MdBlock.Heading -> {
-                    val headingStyle = headingStyleFor(block.level, appearance.fontScale)
-                    val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        buildInlineAnnotatedString(
-                            text = block.text,
-                            linkColor = primaryColor,
-                            codeBackground = codeBackground,
-                            codeColor = codeColor,
-                            inlineCodeSize = inlineCodeSize,
-                            uriHandler = uriHandler,
-                        )
+        blocks.forEachIndexed { blockIdx, block ->
+            key(blockIdx, block::class) {
+                when (block) {
+                    is MdBlock.Heading -> {
+                        val headingStyle = headingStyleFor(block.level, appearance.fontScale)
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            buildInlineAnnotatedString(
+                                text = block.text,
+                                linkColor = primaryColor,
+                                codeBackground = codeBackground,
+                                codeColor = codeColor,
+                                inlineCodeSize = inlineCodeSize,
+                                uriHandler = uriHandler,
+                                onOpenFileLink = onOpenFileLink,
+                            )
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = annotated,
+                                style = headingStyle,
+                                color = color,
+                            )
+                            if (block.level == 1) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                                )
+                            }
+                        }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+
+                    is MdBlock.Paragraph -> {
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            buildInlineAnnotatedString(
+                                text = block.text,
+                                linkColor = primaryColor,
+                                codeBackground = codeBackground,
+                                codeColor = codeColor,
+                                inlineCodeSize = inlineCodeSize,
+                                uriHandler = uriHandler,
+                                onOpenFileLink = onOpenFileLink,
+                            )
+                        }
                         Text(
                             text = annotated,
-                            style = headingStyle,
+                            style = MaterialTheme.typography.bodyLarge,
                             color = color,
                         )
-                        if (block.level == 1) {
-                            HorizontalDivider(
-                                color = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                            )
-                        }
                     }
-                }
 
-                is MdBlock.Paragraph -> {
-                    val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        buildInlineAnnotatedString(
-                            text = block.text,
-                            linkColor = primaryColor,
-                            codeBackground = codeBackground,
-                            codeColor = codeColor,
-                            inlineCodeSize = inlineCodeSize,
-                            uriHandler = uriHandler,
-                        )
-                    }
-                    Text(
-                        text = annotated,
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = color,
-                    )
-                }
-
-                is MdBlock.TaskList -> {
-                    val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        block.items.map { item ->
-                            item.checked to buildInlineAnnotatedString(
-                                text = item.text,
-                                linkColor = primaryColor,
-                                codeBackground = codeBackground,
-                                codeColor = codeColor,
-                                inlineCodeSize = inlineCodeSize,
-                                uriHandler = uriHandler,
-                            )
+                    is MdBlock.TaskList -> {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            block.items.map { item ->
+                                item.checked to buildInlineAnnotatedString(
+                                    text = item.text,
+                                    linkColor = primaryColor,
+                                    codeBackground = codeBackground,
+                                    codeColor = codeColor,
+                                    inlineCodeSize = inlineCodeSize,
+                                    uriHandler = uriHandler,
+                                    onOpenFileLink = onOpenFileLink,
+                                )
+                            }
                         }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        annotatedItems.forEach { (checked, annotated) ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.Top,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .padding(top = 3.dp)
-                                        .size(18.dp)
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(
-                                            if (checked) primaryColor else Color.Transparent,
-                                        )
-                                        .border(
-                                            width = 1.5.dp,
-                                            color = if (checked) primaryColor else mutedColor.copy(alpha = 0.7f),
-                                            shape = RoundedCornerShape(5.dp),
-                                        ),
-                                    contentAlignment = Alignment.Center,
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            annotatedItems.forEach { (checked, annotated) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
-                                    if (checked) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Completed",
-                                            tint = MaterialTheme.colorScheme.onPrimary,
-                                            modifier = Modifier.size(13.dp),
-                                        )
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = 3.dp)
+                                            .size(18.dp)
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(
+                                                if (checked) primaryColor else Color.Transparent,
+                                            )
+                                            .border(
+                                                width = 1.5.dp,
+                                                color = if (checked) primaryColor else mutedColor.copy(alpha = 0.7f),
+                                                shape = RoundedCornerShape(5.dp),
+                                            ),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        if (checked) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Completed",
+                                                tint = MaterialTheme.colorScheme.onPrimary,
+                                                modifier = Modifier.size(13.dp),
+                                            )
+                                        }
                                     }
+                                    Text(
+                                        text = annotated,
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
+                                        ),
+                                        color = if (checked) mutedColor else color,
+                                        modifier = Modifier.weight(1f),
+                                    )
                                 }
-                                Text(
-                                    text = annotated,
-                                    style = MaterialTheme.typography.bodyLarge.copy(
-                                        textDecoration = if (checked) TextDecoration.LineThrough else TextDecoration.None,
-                                    ),
-                                    color = if (checked) mutedColor else color,
-                                    modifier = Modifier.weight(1f),
-                                )
                             }
                         }
                     }
-                }
 
-                is MdBlock.BulletList -> {
-                    val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        block.items.map { item ->
-                            buildInlineAnnotatedString(
-                                text = item,
-                                linkColor = primaryColor,
-                                codeBackground = codeBackground,
-                                codeColor = codeColor,
-                                inlineCodeSize = inlineCodeSize,
-                                uriHandler = uriHandler,
-                            )
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        annotatedItems.forEach { annotated ->
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = "•",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = primaryColor.copy(alpha = 0.85f),
-                                    modifier = Modifier.padding(start = 4.dp, end = 10.dp),
-                                )
-                                Text(
-                                    text = annotated,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = color,
-                                    modifier = Modifier.weight(1f),
+                    is MdBlock.BulletList -> {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            block.items.map { item ->
+                                buildInlineAnnotatedString(
+                                    text = item,
+                                    linkColor = primaryColor,
+                                    codeBackground = codeBackground,
+                                    codeColor = codeColor,
+                                    inlineCodeSize = inlineCodeSize,
+                                    uriHandler = uriHandler,
+                                    onOpenFileLink = onOpenFileLink,
                                 )
                             }
                         }
-                    }
-                }
-
-                is MdBlock.OrderedList -> {
-                    val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        block.items.map { item ->
-                            buildInlineAnnotatedString(
-                                text = item,
-                                linkColor = primaryColor,
-                                codeBackground = codeBackground,
-                                codeColor = codeColor,
-                                inlineCodeSize = inlineCodeSize,
-                                uriHandler = uriHandler,
-                            )
-                        }
-                    }
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        annotatedItems.forEachIndexed { index, annotated ->
-                            Row(modifier = Modifier.fillMaxWidth()) {
-                                Text(
-                                    text = "${block.start + index}.",
-                                    style = MaterialTheme.typography.bodyLarge.copy(
-                                        fontFeatureSettings = "tnum",
-                                    ),
-                                    color = primaryColor.copy(alpha = 0.85f),
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            annotatedItems.forEachIndexed { itemIdx, annotated ->
+                                val indentLevel = block.indents.getOrElse(itemIdx) { 0 }
+                                val bulletGlyph = when (indentLevel) {
+                                    0 -> "•"
+                                    1 -> "◦"
+                                    else -> "▪"
+                                }
+                                Row(
                                     modifier = Modifier
-                                        .widthIn(min = 24.dp)
-                                        .padding(start = 2.dp, end = 8.dp),
-                                )
-                                Text(
-                                    text = annotated,
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = color,
-                                    modifier = Modifier.weight(1f),
-                                )
+                                        .fillMaxWidth()
+                                        .padding(start = (indentLevel * 16).dp),
+                                ) {
+                                    Text(
+                                        text = bulletGlyph,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = primaryColor.copy(alpha = 0.85f),
+                                        modifier = Modifier.padding(start = 4.dp, end = 10.dp),
+                                    )
+                                    Text(
+                                        text = annotated,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = color,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
                             }
                         }
                     }
-                }
 
-                is MdBlock.CodeBlock -> {
-                    CodeBlockCard(
-                        code = block.code,
-                        language = block.language,
-                    )
-                }
+                    is MdBlock.OrderedList -> {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            block.items.map { item ->
+                                buildInlineAnnotatedString(
+                                    text = item,
+                                    linkColor = primaryColor,
+                                    codeBackground = codeBackground,
+                                    codeColor = codeColor,
+                                    inlineCodeSize = inlineCodeSize,
+                                    uriHandler = uriHandler,
+                                    onOpenFileLink = onOpenFileLink,
+                                )
+                            }
+                        }
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            annotatedItems.forEachIndexed { index, annotated ->
+                                Row(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        text = "${block.start + index}.",
+                                        style = MaterialTheme.typography.bodyLarge.copy(
+                                            fontFeatureSettings = "tnum",
+                                        ),
+                                        color = primaryColor.copy(alpha = 0.85f),
+                                        modifier = Modifier
+                                            .widthIn(min = 24.dp)
+                                            .padding(start = 2.dp, end = 8.dp),
+                                    )
+                                    Text(
+                                        text = annotated,
+                                        style = MaterialTheme.typography.bodyLarge,
+                                        color = color,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+                            }
+                        }
+                    }
 
-                is MdBlock.Callout -> {
-                    MarkdownCalloutCard(
-                        callout = block,
-                        textColor = color,
-                        linkColor = primaryColor,
-                        codeBackground = codeBackground,
-                        codeColor = codeColor,
-                        inlineCodeSize = inlineCodeSize,
-                        uriHandler = uriHandler,
-                    )
-                }
+                    is MdBlock.CodeBlock -> {
+                        CodeBlockCard(
+                            code = block.code,
+                            language = block.language,
+                        )
+                    }
 
-                is MdBlock.Quote -> {
-                    val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
-                        buildInlineAnnotatedString(
-                            text = block.text,
+                    is MdBlock.Callout -> {
+                        MarkdownCalloutCard(
+                            callout = block,
+                            textColor = color,
                             linkColor = primaryColor,
                             codeBackground = codeBackground,
                             codeColor = codeColor,
                             inlineCodeSize = inlineCodeSize,
                             uriHandler = uriHandler,
+                            onOpenFileLink = onOpenFileLink,
                         )
                     }
-                    val quoteBg = MaterialTheme.colorScheme.surface.copy(
-                        alpha = if (appearance.hasActiveWallpaper) 0.55f else 0.7f,
-                    )
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                            .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
-                            .background(quoteBg)
-                            .padding(end = 12.dp, top = 8.dp, bottom = 8.dp),
-                    ) {
-                        Box(
+
+                    is MdBlock.Quote -> {
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                            buildInlineAnnotatedString(
+                                text = block.text,
+                                linkColor = primaryColor,
+                                codeBackground = codeBackground,
+                                codeColor = codeColor,
+                                inlineCodeSize = inlineCodeSize,
+                                uriHandler = uriHandler,
+                                onOpenFileLink = onOpenFileLink,
+                            )
+                        }
+                        val quoteBg = MaterialTheme.colorScheme.surface.copy(
+                            alpha = if (appearance.hasActiveWallpaper) 0.55f else 0.7f,
+                        )
+                        Row(
                             modifier = Modifier
-                                .width(3.5.dp)
-                                .fillMaxHeight()
-                                .background(
-                                    color = primaryColor.copy(alpha = 0.78f),
-                                    shape = RoundedCornerShape(2.dp),
-                                ),
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Text(
-                            text = annotated,
-                            style = MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic),
-                            color = mutedColor,
-                            modifier = Modifier.weight(1f),
+                                .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
+                                .clip(RoundedCornerShape(topEnd = 10.dp, bottomEnd = 10.dp))
+                                .background(quoteBg)
+                                .padding(end = 12.dp, top = 8.dp, bottom = 8.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .width(3.5.dp)
+                                    .fillMaxHeight()
+                                    .background(
+                                        color = primaryColor.copy(alpha = 0.78f),
+                                        shape = RoundedCornerShape(2.dp),
+                                    ),
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = annotated,
+                                style = MaterialTheme.typography.bodyLarge.copy(fontStyle = FontStyle.Italic),
+                                color = mutedColor,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+
+                    is MdBlock.Table -> {
+                        MarkdownTable(
+                            table = block,
+                            textColor = color,
+                            linkColor = primaryColor,
+                            codeBackground = codeBackground,
+                            codeColor = codeColor,
+                            inlineCodeSize = inlineCodeSize,
+                            uriHandler = uriHandler,
+                            onOpenFileLink = onOpenFileLink,
                         )
                     }
-                }
 
-                is MdBlock.Table -> {
-                    MarkdownTable(
-                        table = block,
-                        textColor = color,
-                        linkColor = primaryColor,
-                        codeBackground = codeBackground,
-                        codeColor = codeColor,
-                        inlineCodeSize = inlineCodeSize,
-                        uriHandler = uriHandler,
-                    )
-                }
-
-                MdBlock.Divider -> {
-                    HorizontalDivider(
-                        color = MaterialTheme.colorScheme.outline.copy(alpha = 0.75f),
-                        modifier = Modifier.padding(vertical = 4.dp),
-                    )
+                    MdBlock.Divider -> {
+                        HorizontalDivider(
+                            color = MaterialTheme.colorScheme.outline.copy(alpha = 0.75f),
+                            modifier = Modifier.padding(vertical = 4.dp),
+                        )
+                    }
                 }
             }
         }
@@ -351,6 +373,7 @@ private fun MarkdownCalloutCard(
     codeColor: Color,
     inlineCodeSize: TextUnit,
     uriHandler: UriHandler,
+    onOpenFileLink: ((String) -> Unit)?,
 ) {
     val appearance = LocalAppearanceConfig.current
     val (accent, icon) = when (callout.kind) {
@@ -361,7 +384,7 @@ private fun MarkdownCalloutCard(
         CalloutKind.CAUTION -> StatusError to Icons.Rounded.ErrorOutline
     }
 
-    val bodyAnnotated = remember(callout.body, linkColor, codeBackground, codeColor, inlineCodeSize) {
+    val bodyAnnotated = remember(callout.body, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
         buildInlineAnnotatedString(
             text = callout.body,
             linkColor = linkColor,
@@ -369,6 +392,7 @@ private fun MarkdownCalloutCard(
             codeColor = codeColor,
             inlineCodeSize = inlineCodeSize,
             uriHandler = uriHandler,
+            onOpenFileLink = onOpenFileLink,
         )
     }
 
@@ -435,6 +459,7 @@ private fun MarkdownTable(
     codeColor: Color,
     inlineCodeSize: TextUnit,
     uriHandler: UriHandler,
+    onOpenFileLink: ((String) -> Unit)?,
 ) {
     val appearance = LocalAppearanceConfig.current
     val columnCount = remember(table) {
@@ -451,7 +476,7 @@ private fun MarkdownTable(
         }
     }
 
-    val headerCells = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize) {
+    val headerCells = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
         (0 until columnCount).map { col ->
             buildInlineAnnotatedString(
                 text = table.header.getOrElse(col) { "" },
@@ -460,11 +485,12 @@ private fun MarkdownTable(
                 codeColor = codeColor,
                 inlineCodeSize = inlineCodeSize,
                 uriHandler = uriHandler,
+                onOpenFileLink = onOpenFileLink,
             )
         }
     }
 
-    val bodyRows = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize) {
+    val bodyRows = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
         table.rows.map { row ->
             (0 until columnCount).map { col ->
                 buildInlineAnnotatedString(
@@ -474,6 +500,7 @@ private fun MarkdownTable(
                     codeColor = codeColor,
                     inlineCodeSize = inlineCodeSize,
                     uriHandler = uriHandler,
+                    onOpenFileLink = onOpenFileLink,
                 )
             }
         }
@@ -576,59 +603,122 @@ private fun buildInlineAnnotatedString(
     codeColor: Color,
     inlineCodeSize: TextUnit,
     uriHandler: UriHandler,
-): AnnotatedString {
-    val inlines = MarkdownParser.parseInlines(text)
-    return buildAnnotatedString {
-        inlines.forEach { inline ->
-            when (inline) {
-                is MdInline.Text -> append(inline.text)
-                is MdInline.Bold -> {
-                    withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
-                        append(inline.text)
-                    }
-                }
+    onOpenFileLink: ((String) -> Unit)? = null,
+): AnnotatedString = buildAnnotatedString {
+    appendInlineNodes(
+        text = text,
+        linkColor = linkColor,
+        codeBackground = codeBackground,
+        codeColor = codeColor,
+        inlineCodeSize = inlineCodeSize,
+        uriHandler = uriHandler,
+        onOpenFileLink = onOpenFileLink,
+        depth = 0,
+    )
+}
 
-                is MdInline.Italic -> {
-                    withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
-                        append(inline.text)
-                    }
-                }
-
-                is MdInline.Code -> {
-                    withStyle(
-                        SpanStyle(
-                            fontFamily = JetBrainsMonoFamily,
-                            fontSize = inlineCodeSize,
-                            color = codeColor,
-                            background = codeBackground,
-                        ),
-                    ) {
-                        append(" ${inline.text} ")
-                    }
-                }
-
-                is MdInline.Strike -> {
-                    withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
-                        append(inline.text)
-                    }
-                }
-
-                is MdInline.Link -> {
-                    val annotation = LinkAnnotation.Url(
-                        url = inline.url,
-                        styles = TextLinkStyles(
-                            style = SpanStyle(
-                                color = linkColor,
-                                textDecoration = TextDecoration.Underline,
-                            ),
-                        ),
-                        linkInteractionListener = LinkInteractionListener {
-                            runCatching { uriHandler.openUri(inline.url) }
-                        },
+private fun AnnotatedString.Builder.appendInlineNodes(
+    text: String,
+    linkColor: Color,
+    codeBackground: Color,
+    codeColor: Color,
+    inlineCodeSize: TextUnit,
+    uriHandler: UriHandler,
+    onOpenFileLink: ((String) -> Unit)?,
+    depth: Int,
+) {
+    val inlines = if (depth < 4) MarkdownParser.parseInlines(text) else listOf(MdInline.Text(text))
+    inlines.forEach { inline ->
+        when (inline) {
+            is MdInline.Text -> append(inline.text)
+            is MdInline.Bold -> {
+                withStyle(SpanStyle(fontWeight = FontWeight.SemiBold)) {
+                    appendInlineNodes(
+                        text = inline.text,
+                        linkColor = linkColor,
+                        codeBackground = codeBackground,
+                        codeColor = codeColor,
+                        inlineCodeSize = inlineCodeSize,
+                        uriHandler = uriHandler,
+                        onOpenFileLink = onOpenFileLink,
+                        depth = depth + 1,
                     )
-                    withLink(annotation) {
-                        append(inline.label)
-                    }
+                }
+            }
+
+            is MdInline.Italic -> {
+                withStyle(SpanStyle(fontStyle = FontStyle.Italic)) {
+                    appendInlineNodes(
+                        text = inline.text,
+                        linkColor = linkColor,
+                        codeBackground = codeBackground,
+                        codeColor = codeColor,
+                        inlineCodeSize = inlineCodeSize,
+                        uriHandler = uriHandler,
+                        onOpenFileLink = onOpenFileLink,
+                        depth = depth + 1,
+                    )
+                }
+            }
+
+            is MdInline.Code -> {
+                withStyle(
+                    SpanStyle(
+                        fontFamily = JetBrainsMonoFamily,
+                        fontSize = inlineCodeSize,
+                        color = codeColor,
+                        background = codeBackground,
+                    ),
+                ) {
+                    append("\u2009${inline.text}\u2009")
+                }
+            }
+
+            is MdInline.Strike -> {
+                withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) {
+                    appendInlineNodes(
+                        text = inline.text,
+                        linkColor = linkColor,
+                        codeBackground = codeBackground,
+                        codeColor = codeColor,
+                        inlineCodeSize = inlineCodeSize,
+                        uriHandler = uriHandler,
+                        onOpenFileLink = onOpenFileLink,
+                        depth = depth + 1,
+                    )
+                }
+            }
+
+            is MdInline.Link -> {
+                val isFileCitation = inline.url.startsWith("file://", ignoreCase = true)
+                val annotation = LinkAnnotation.Url(
+                    url = inline.url,
+                    styles = TextLinkStyles(
+                        style = SpanStyle(
+                            color = linkColor,
+                            fontWeight = if (isFileCitation) FontWeight.Medium else null,
+                            textDecoration = if (isFileCitation) TextDecoration.None else TextDecoration.Underline,
+                        ),
+                    ),
+                    linkInteractionListener = LinkInteractionListener {
+                        if (isFileCitation && onOpenFileLink != null) {
+                            onOpenFileLink(inline.url)
+                        } else if (!isFileCitation) {
+                            runCatching { uriHandler.openUri(inline.url) }
+                        }
+                    },
+                )
+                withLink(annotation) {
+                    appendInlineNodes(
+                        text = inline.label,
+                        linkColor = linkColor,
+                        codeBackground = codeBackground,
+                        codeColor = codeColor,
+                        inlineCodeSize = inlineCodeSize,
+                        uriHandler = uriHandler,
+                        onOpenFileLink = onOpenFileLink,
+                        depth = depth + 1,
+                    )
                 }
             }
         }

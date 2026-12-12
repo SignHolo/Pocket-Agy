@@ -207,9 +207,35 @@ describe("Pocket Agy bridge HTTP & WebSocket server", () => {
             name: "Pocket Agy",
             folders: ["c:/Users/Asus/Documents/GitHub/Agy Remote"],
             isWorkspaceOnly: false,
+            pinned: false,
+            starred: false,
           },
         ],
       });
+
+      const pinProjectRes = await server1.app.inject({
+        method: "PATCH",
+        url: "/api/v1/projects/proj-1",
+        headers: { authorization: `Bearer ${accessToken}` },
+        payload: { pinned: true, starred: true },
+      });
+      expect(pinProjectRes.statusCode).toBe(200);
+      expect(pinProjectRes.json()).toEqual({
+        id: "proj-1",
+        name: "Pocket Agy",
+        folders: ["c:/Users/Asus/Documents/GitHub/Agy Remote"],
+        isWorkspaceOnly: false,
+        pinned: true,
+        starred: true,
+      });
+
+      const missingProjectRes = await server1.app.inject({
+        method: "PATCH",
+        url: "/api/v1/projects/does-not-exist",
+        headers: { authorization: `Bearer ${accessToken}` },
+        payload: { pinned: true },
+      });
+      expect(missingProjectRes.statusCode).toBe(404);
     } finally {
       await server1.app.close();
     }
@@ -231,6 +257,25 @@ describe("Pocket Agy bridge HTTP & WebSocket server", () => {
       });
       expect(statusFallback.statusCode).toBe(200);
       expect(statusFallback.json().agyVersion).toBeNull();
+
+      const reloadedProjectsRes = await server2.app.inject({
+        method: "GET",
+        url: "/api/v1/projects",
+        headers: { authorization: `Bearer ${accessToken}` },
+      });
+      expect(reloadedProjectsRes.statusCode).toBe(200);
+      expect(reloadedProjectsRes.json()).toEqual({
+        projects: [
+          {
+            id: "proj-1",
+            name: "Pocket Agy",
+            folders: ["c:/Users/Asus/Documents/GitHub/Agy Remote"],
+            isWorkspaceOnly: false,
+            pinned: true,
+            starred: true,
+          },
+        ],
+      });
 
       const devicesRes = await server2.app.inject({
         method: "GET",
@@ -785,17 +830,31 @@ describe("Pocket Agy bridge HTTP & WebSocket server", () => {
           {
             id: "model-alpha",
             displayName: "Model Alpha",
+            family: "Model Alpha",
+            effort: null,
+            provider: null,
             availableOnLiveAgy2: true,
             availableOnAcp: true,
           },
           {
             id: "model-beta",
             displayName: "Model Beta",
+            family: "Model Beta",
+            effort: null,
+            provider: null,
             availableOnLiveAgy2: true,
             availableOnAcp: true,
           },
         ],
       });
+
+      const refreshedModelsRes = await app.inject({
+        method: "GET",
+        url: "/api/v1/models?refresh=true",
+        headers: auth,
+      });
+      expect(refreshedModelsRes.statusCode).toBe(200);
+      expect(refreshedModelsRes.json().models).toHaveLength(2);
 
       const quotaRes = await app.inject({
         method: "GET",

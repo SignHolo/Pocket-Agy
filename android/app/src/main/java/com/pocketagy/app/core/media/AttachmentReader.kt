@@ -8,6 +8,12 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 
+data class InspectedAttachment(
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+)
+
 data class ReadAttachment(
     val fileName: String,
     val mimeType: String,
@@ -58,6 +64,56 @@ object AttachmentReader {
             else -> "bin"
         }
         return "attachment_$nowMs.$ext"
+    }
+
+    /**
+     * Reads only URI metadata (name, mime, reported size) without loading file contents
+     * into heap memory, enabling zero-copy streaming uploads via ContentResolver.
+     */
+    suspend fun inspectUri(
+        context: Context,
+        uri: Uri,
+    ): Result<InspectedAttachment> = withContext(Dispatchers.IO) {
+        runCatching {
+            val resolver = context.contentResolver
+            val mimeType = resolver.getType(uri)?.takeIf { it.isNotBlank() }
+                ?: "application/octet-stream"
+
+            var displayName: String? = null
+            var reportedSize = -1L
+
+            resolver.query(
+                uri,
+                arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE),
+                null,
+                null,
+                null,
+            )?.use { cursor ->
+                if (cursor.moveToFirst()) {
+                    val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                    if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
+                        displayName = cursor.getString(nameIndex)
+                    }
+                    val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
+                        reportedSize = cursor.getLong(sizeIndex)
+                    }
+                }
+            }
+
+            if (reportedSize > 0L) {
+                validateSize(reportedSize).getOrThrow()
+            }
+
+            val resolvedName = displayName?.trim()?.takeIf { it.isNotEmpty() }
+                ?: inferFallbackFileName(mimeType, System.currentTimeMillis())
+
+            InspectedAttachment(
+                fileName = resolvedName,
+                mimeType = mimeType,
+                sizeBytes = reportedSize.coerceAtLeast(0L),
+            )
+        }
     }
 
     suspend fun readFromUri(

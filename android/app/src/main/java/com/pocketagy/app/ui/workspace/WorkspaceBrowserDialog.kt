@@ -18,6 +18,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -51,9 +52,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,6 +65,8 @@ import com.pocketagy.app.core.model.GitDiffFile
 import com.pocketagy.app.core.model.ProjectDiffResponse
 import com.pocketagy.app.core.model.WorkspaceFileContent
 import com.pocketagy.app.core.model.WorkspaceFileEntry
+import com.pocketagy.app.ui.common.HapticCue
+import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.components.markdown.CodeBlockCard
 import com.pocketagy.app.ui.components.markdown.MarkdownText
 import com.pocketagy.app.ui.theme.StatusError
@@ -81,11 +83,29 @@ fun ProjectDiffDialog(
     error: String?,
     onRefresh: () -> Unit,
     onDismiss: () -> Unit,
+    initialFilePath: String? = null,
 ) {
     var selectedFile by remember { mutableStateOf<GitDiffFile?>(null) }
+    var appliedInitialSelection by remember(initialFilePath) { mutableStateOf(false) }
     val clipboardManager = LocalClipboardManager.current
-    val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
+
+    LaunchedEffect(diff, initialFilePath) {
+        if (!appliedInitialSelection && !initialFilePath.isNullOrBlank() && diff != null) {
+            val normalizedTarget = initialFilePath.replace('\\', '/').trimStart('/')
+            val match = diff.files.firstOrNull { file ->
+                val p = file.path.replace('\\', '/').trimStart('/')
+                p.equals(normalizedTarget, ignoreCase = true) ||
+                    p.endsWith("/$normalizedTarget", ignoreCase = true) ||
+                    normalizedTarget.endsWith("/$p", ignoreCase = true)
+            }
+            if (match != null) {
+                selectedFile = match
+                appliedInitialSelection = true
+            }
+        }
+    }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -95,7 +115,13 @@ fun ProjectDiffDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            if (selectedFile != null) {
+                selectedFile = null
+            } else {
+                onDismiss()
+            }
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Scaffold(
@@ -145,7 +171,7 @@ fun ProjectDiffDialog(
                                 onClick = {
                                     val text = selectedFile?.unifiedDiff ?: return@IconButton
                                     clipboardManager.setText(AnnotatedString(text))
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    view.performPocketHaptic(HapticCue.COPY)
                                     copied = true
                                 },
                                 enabled = !selectedFile?.unifiedDiff.isNullOrBlank(),
@@ -339,15 +365,16 @@ private fun UnifiedDiffViewer(
     }
 
     val lines = remember(unifiedDiff) { unifiedDiff.lines() }
-    val horizontalScroll = rememberScrollState()
+    val sharedHorizontalScroll = rememberScrollState()
 
-    Column(
-        modifier = modifier
-            .verticalScroll(rememberScrollState())
-            .horizontalScroll(horizontalScroll)
-            .padding(vertical = 8.dp),
+    LazyColumn(
+        modifier = modifier,
+        contentPadding = PaddingValues(vertical = 8.dp),
     ) {
-        lines.forEach { line ->
+        itemsIndexed(
+            items = lines,
+            key = { index, _ -> index },
+        ) { _, line ->
             val kind = classifyDiffLine(line)
             val bgColor = when (kind) {
                 DiffLineKind.ADD -> StatusRunning.copy(alpha = 0.14f)
@@ -363,21 +390,28 @@ private fun UnifiedDiffViewer(
                 DiffLineKind.CONTEXT -> MaterialTheme.colorScheme.onSurface
             }
 
-            Text(
-                text = if (line.isEmpty()) " " else line,
-                style = MaterialTheme.typography.bodySmall.copy(
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
-                ),
-                color = textColor,
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(bgColor)
+                    .horizontalScroll(sharedHorizontalScroll)
                     .padding(horizontal = 12.dp, vertical = 1.dp),
-            )
+            ) {
+                Text(
+                    text = if (line.isEmpty()) " " else line,
+                    style = MaterialTheme.typography.bodySmall.copy(
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 12.sp,
+                        lineHeight = 18.sp,
+                    ),
+                    color = textColor,
+                    softWrap = false,
+                )
+            }
         }
-        Spacer(modifier = Modifier.height(24.dp))
+        item(key = "diff_bottom_spacer") {
+            Spacer(modifier = Modifier.height(24.dp))
+        }
     }
 }
 
@@ -399,7 +433,7 @@ fun ProjectFilesDialog(
     onDismiss: () -> Unit,
 ) {
     val clipboardManager = LocalClipboardManager.current
-    val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -410,7 +444,16 @@ fun ProjectFilesDialog(
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = {
+            when {
+                openedFile != null -> onCloseFile()
+                currentPath.isNotBlank() -> {
+                    val parent = currentPath.substringBeforeLast('/', missingDelimiterValue = "")
+                    onNavigateDir(parent)
+                }
+                else -> onDismiss()
+            }
+        },
         properties = DialogProperties(usePlatformDefaultWidth = false),
     ) {
         Scaffold(
@@ -468,7 +511,7 @@ fun ProjectFilesDialog(
                             IconButton(
                                 onClick = {
                                     clipboardManager.setText(AnnotatedString(openedFile.content))
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    view.performPocketHaptic(HapticCue.COPY)
                                     copied = true
                                 },
                             ) {

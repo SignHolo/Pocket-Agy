@@ -7,19 +7,18 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.WrapText
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,10 +34,11 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -47,6 +47,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.ui.common.HapticCue
+import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.theme.CodeThemePreset
 import com.pocketagy.app.ui.theme.LocalAppearanceConfig
 import com.pocketagy.app.ui.theme.codeTextStyleFor
@@ -156,8 +158,9 @@ fun CodeBlockCard(
     }
 
     val clipboardManager = LocalClipboardManager.current
-    val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
+    var wrapLines by remember(appearance.wrapCodeLines) { mutableStateOf(appearance.wrapCodeLines) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -166,13 +169,8 @@ fun CodeBlockCard(
         }
     }
 
-    val lines = remember(code) { code.split('\n') }
-    val highlightedLines = remember(code, language, palette) {
-        highlightCodeLines(
-            code = code,
-            language = language,
-            palette = palette,
-        )
+    val lineCount = remember(code) {
+        if (code.isEmpty()) 1 else code.count { it == '\n' } + 1
     }
 
     val surfaceAlpha = if (appearance.hasActiveWallpaper) {
@@ -189,7 +187,7 @@ fun CodeBlockCard(
         modifier = modifier.fillMaxWidth(),
     ) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // Header bar: language badge + line count + copy button
+            // Header bar: language badge + line count + wrap toggle + copy button
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -208,7 +206,7 @@ fun CodeBlockCard(
                         color = palette.baseText.copy(alpha = 0.85f),
                     )
                     Text(
-                        text = "${lines.size} ${if (lines.size == 1) "line" else "lines"}",
+                        text = "$lineCount ${if (lineCount == 1) "line" else "lines"}",
                         style = MaterialTheme.typography.labelSmall.copy(fontFeatureSettings = "tnum"),
                         color = palette.gutterText,
                     )
@@ -228,8 +226,22 @@ fun CodeBlockCard(
                     }
                     IconButton(
                         onClick = {
+                            wrapLines = !wrapLines
+                            view.performPocketHaptic(HapticCue.TICK)
+                        },
+                        modifier = Modifier.size(34.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.WrapText,
+                            contentDescription = if (wrapLines) "Disable line wrap" else "Wrap long lines",
+                            tint = if (wrapLines) palette.keyword else palette.gutterText,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = {
                             clipboardManager.setText(AnnotatedString(code))
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            view.performPocketHaptic(HapticCue.COPY)
                             copied = true
                         },
                         modifier = Modifier.size(34.dp),
@@ -247,61 +259,87 @@ fun CodeBlockCard(
             HorizontalDivider(color = palette.border)
 
             val showLineNumbers = appearance.showCodeLineNumbers
-            val wrapLines = appearance.wrapCodeLines
-            val gutterDigits = lines.size.toString().length.coerceAtLeast(2)
+            val gutterDigits = lineCount.toString().length.coerceAtLeast(2)
             val gutterWidth = (gutterDigits * 9 + 14).dp
+            val skipHighlight = code.length > MAX_HIGHLIGHT_CHARS || lineCount > MAX_HIGHLIGHT_LINES
 
             if (wrapLines) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 10.dp),
-                ) {
-                    highlightedLines.forEachIndexed { index, annotatedLine ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = if (showLineNumbers) 6.dp else 14.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            if (showLineNumbers) {
+                // Only compute per-line highlights when wrap mode is active
+                val highlightedLines = remember(code, language, palette, skipHighlight) {
+                    if (skipHighlight) {
+                        code.split('\n').map { AnnotatedString(it) }
+                    } else {
+                        highlightCodeLines(
+                            code = code,
+                            language = language,
+                            palette = palette,
+                        )
+                    }
+                }
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                    ) {
+                        highlightedLines.forEachIndexed { index, annotatedLine ->
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = if (showLineNumbers) 6.dp else 14.dp),
+                                verticalAlignment = Alignment.Top,
+                            ) {
+                                if (showLineNumbers) {
+                                    Text(
+                                        text = "${index + 1}",
+                                        style = codeStyle.copy(
+                                            fontFeatureSettings = "tnum",
+                                            textAlign = TextAlign.End,
+                                        ),
+                                        color = palette.gutterText,
+                                        modifier = Modifier
+                                            .width(gutterWidth)
+                                            .padding(end = 10.dp),
+                                    )
+                                }
                                 Text(
-                                    text = "${index + 1}",
-                                    style = codeStyle.copy(
-                                        fontFeatureSettings = "tnum",
-                                        textAlign = TextAlign.End,
-                                    ),
-                                    color = palette.gutterText,
-                                    modifier = Modifier
-                                        .width(gutterWidth)
-                                        .padding(end = 10.dp),
+                                    text = annotatedLine,
+                                    style = codeStyle,
+                                    color = palette.baseText,
+                                    modifier = Modifier.weight(1f),
                                 )
                             }
-                            Text(
-                                text = annotatedLine,
-                                style = codeStyle,
-                                color = palette.baseText,
-                                modifier = Modifier.weight(1f),
-                            )
                         }
                     }
                 }
             } else {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                ) {
+                // Single-pass layout (no IntrinsicSize.Min double measure!)
+                val combined = remember(code, language, palette, skipHighlight) {
+                    if (skipHighlight) {
+                        AnnotatedString(code)
+                    } else {
+                        highlightCode(code = code, language = language, palette = palette)
+                    }
+                }
+                val dividerBorderColor = palette.border.copy(alpha = 0.65f)
+                Row(modifier = Modifier.fillMaxWidth()) {
                     if (showLineNumbers) {
-                        Column(
+                        val lineNumbersText = remember(lineCount) {
+                            (1..lineCount).joinToString("\n")
+                        }
+                        Box(
                             modifier = Modifier
                                 .background(palette.headerBackground.copy(alpha = surfaceAlpha * 0.65f))
-                                .padding(start = 8.dp, end = 8.dp, top = 12.dp, bottom = 12.dp),
-                            horizontalAlignment = Alignment.End,
+                                .drawBehind {
+                                    drawLine(
+                                        color = dividerBorderColor,
+                                        start = Offset(size.width - 0.5.dp.toPx(), 0f),
+                                        end = Offset(size.width - 0.5.dp.toPx(), size.height),
+                                        strokeWidth = 1.dp.toPx(),
+                                    )
+                                }
+                                .padding(start = 8.dp, end = 9.dp, top = 12.dp, bottom = 12.dp),
                         ) {
-                            val lineNumbersText = remember(lines.size) {
-                                (1..lines.size).joinToString("\n")
-                            }
                             Text(
                                 text = lineNumbersText,
                                 style = codeStyle.copy(
@@ -312,12 +350,6 @@ fun CodeBlockCard(
                                 modifier = Modifier.width((gutterDigits * 9 + 4).dp),
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .fillMaxHeight()
-                                .background(palette.border.copy(alpha = 0.65f)),
-                        )
                     }
 
                     Box(
@@ -326,21 +358,23 @@ fun CodeBlockCard(
                             .horizontalScroll(rememberScrollState())
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                     ) {
-                        val combined = remember(code, language, palette) {
-                            highlightCode(code = code, language = language, palette = palette)
+                        SelectionContainer {
+                            Text(
+                                text = combined,
+                                style = codeStyle,
+                                color = palette.baseText,
+                                softWrap = false,
+                            )
                         }
-                        Text(
-                            text = combined,
-                            style = codeStyle,
-                            color = palette.baseText,
-                            softWrap = false,
-                        )
                     }
                 }
             }
         }
     }
 }
+
+private const val MAX_HIGHLIGHT_CHARS = 20_000
+private const val MAX_HIGHLIGHT_LINES = 300
 
 internal fun highlightCodeLines(
     code: String,

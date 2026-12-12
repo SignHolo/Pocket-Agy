@@ -19,11 +19,13 @@ import androidx.core.content.ContextCompat
 import com.pocketagy.app.MainActivity
 import com.pocketagy.app.R
 import com.pocketagy.app.core.model.ServerFrame
+import com.pocketagy.app.core.network.SocketState
 import com.pocketagy.app.core.storage.SettingsStore
 import com.pocketagy.app.data.PocketAgyRepository
 import dagger.hilt.android.AndroidEntryPoint
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -35,6 +37,7 @@ import javax.inject.Inject
  * Opt-in foreground service that keeps watching active Antigravity 2.0 sessions
  * while the app is backgrounded and fires local alerts on completion or desktop pause.
  */
+@OptIn(ExperimentalCoroutinesApi::class)
 @AndroidEntryPoint
 class AgentMonitorService : Service() {
 
@@ -44,8 +47,11 @@ class AgentMonitorService : Service() {
     @Inject
     lateinit var settingsStore: SettingsStore
 
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Single-threaded dispatcher confines mutable AgentMonitorTracker & idleStopJob cleanly
+    private val trackerDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private val serviceScope = CoroutineScope(SupervisorJob() + trackerDispatcher)
     private val tracker = AgentMonitorTracker()
+    private val recentAlertTimestamps = mutableMapOf<String, Long>()
     private var idleStopJob: Job? = null
     private var startedMonitoring = false
 
@@ -80,7 +86,11 @@ class AgentMonitorService : Service() {
             startObserving()
         }
 
-        return START_STICKY
+        return START_NOT_STICKY
+    }
+
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopSelf()
     }
 
     override fun onDestroy() {
@@ -90,6 +100,10 @@ class AgentMonitorService : Service() {
     }
 
     private fun startObserving() {
+        serviceScope.launch {
+            repository.startSocket()
+        }
+
         serviceScope.launch {
             settingsStore.settings.collect { settings ->
                 if (!settings.backgroundMonitorEnabled) {
@@ -126,10 +140,13 @@ class AgentMonitorService : Service() {
             }
         }
 
+        // Light fallback poll only when the global WebSocket is disconnected
         serviceScope.launch {
             while (true) {
-                delay(POLL_INTERVAL_MS)
-                repository.refreshConversations()
+                delay(FALLBACK_POLL_INTERVAL_MS)
+                if (repository.socketState.value != SocketState.CONNECTED) {
+                    repository.refreshConversations()
+                }
             }
         }
     }
@@ -157,6 +174,14 @@ class AgentMonitorService : Service() {
     }
 
     private fun postAlert(alert: MonitorAlert) {
+        val dedupKey = "${alert::class.simpleName}:${alert.conversationId}"
+        val now = System.currentTimeMillis()
+        val lastAt = recentAlertTimestamps[dedupKey]
+        if (lastAt != null && now - lastAt < ALERT_DEDUP_WINDOW_MS) {
+            return
+        }
+        recentAlertTimestamps[dedupKey] = now
+
         val (title, body) = when (alert) {
             is MonitorAlert.AgentFinished ->
                 "Agent finished" to alert.title
@@ -174,7 +199,7 @@ class AgentMonitorService : Service() {
             .setContentText(body)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setAutoCancel(true)
-            .setContentIntent(createLaunchIntent())
+            .setContentIntent(createLaunchIntent(alert.conversationId))
             .build()
 
         val id = ALERT_NOTIFICATION_BASE_ID + (alert.conversationId.hashCode() and 0x0FFF)
@@ -199,18 +224,26 @@ class AgentMonitorService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setContentIntent(createLaunchIntent())
+            .setContentIntent(createLaunchIntent(null))
             .addAction(0, "Stop", stopPending)
             .build()
     }
 
-    private fun createLaunchIntent(): PendingIntent {
+    private fun createLaunchIntent(conversationId: String?): PendingIntent {
         val launchIntent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            if (!conversationId.isNullOrBlank()) {
+                putExtra(EXTRA_CONVERSATION_ID, conversationId)
+            }
+        }
+        val requestCode = if (conversationId.isNullOrBlank()) {
+            0
+        } else {
+            1000 + (conversationId.hashCode() and 0x0FFF)
         }
         return PendingIntent.getActivity(
             this,
-            0,
+            requestCode,
             launchIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
@@ -252,12 +285,14 @@ class AgentMonitorService : Service() {
     }
 
     companion object {
+        const val EXTRA_CONVERSATION_ID = "com.pocketagy.app.extra.CONVERSATION_ID"
         private const val CHANNEL_MONITOR = "pocket_agy_monitor"
         private const val CHANNEL_ALERTS = "pocket_agy_alerts"
         private const val ONGOING_NOTIFICATION_ID = 4101
         private const val ALERT_NOTIFICATION_BASE_ID = 4200
-        private const val POLL_INTERVAL_MS = 15_000L
+        private const val FALLBACK_POLL_INTERVAL_MS = 30_000L
         private const val IDLE_GRACE_MS = 5_000L
+        private const val ALERT_DEDUP_WINDOW_MS = 10_000L
         private const val ACTION_STOP = "com.pocketagy.app.action.STOP_MONITOR"
 
         fun startIfNeeded(context: Context) {

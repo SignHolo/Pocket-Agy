@@ -110,7 +110,7 @@ paths:
 
   /api/v1/projects:
     get:
-      summary: List Antigravity 2.0 projects from ~/.gemini/config/projects/*.json
+      summary: List Antigravity 2.0 projects from ~/.gemini/config/projects/*.json with Pocket Agy pin/star state
       responses:
         "200":
           description: Project list
@@ -124,6 +124,39 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/ProjectItem"
+
+  /api/v1/projects/{projectId}:
+    patch:
+      summary: Pin or star a registered project in Pocket Agy host preferences
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema:
+            type: string
+            minLength: 1
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                pinned:
+                  type: boolean
+                starred:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated project item
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProjectItem"
+        "400":
+          description: Invalid project update payload
+        "404":
+          description: Project not found
 
   /api/v1/projects/{projectId}/files:
     get:
@@ -346,7 +379,7 @@ paths:
 
   /api/v1/conversations/{conversationId}/transcript:
     get:
-      summary: Read transcript steps (optionally after a cursor stepIndex)
+      summary: Read transcript steps (optionally after/before a cursor stepIndex with limit)
       parameters:
         - $ref: "#/components/parameters/ConversationId"
         - name: afterStepIndex
@@ -355,9 +388,24 @@ paths:
             type: integer
             minimum: -1
             default: -1
+        - name: beforeStepIndex
+          in: query
+          schema:
+            type: integer
+            minimum: 0
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
       responses:
         "200":
           description: Ordered transcript steps
+          headers:
+            ETag:
+              schema:
+                type: string
           content:
             application/json:
               schema:
@@ -370,6 +418,10 @@ paths:
                     type: array
                     items:
                       $ref: "#/components/schemas/TranscriptStep"
+                  hasMore:
+                    type: boolean
+        "304":
+          description: Transcript unchanged (If-None-Match ETag matched)
 
   /api/v1/conversations/{conversationId}/messages:
     post:
@@ -457,6 +509,8 @@ paths:
               schema:
                 type: string
                 format: binary
+        "304":
+          description: Artifact unchanged (If-None-Match ETag matched)
         "400":
           description: Invalid conversationId or forbidden/traversal artifact path
         "401":
@@ -527,7 +581,14 @@ paths:
 
   /api/v1/models:
     get:
-      summary: Dynamically list available models from agy models / ACP
+      summary: Dynamically list available models synced with the active agy account
+      parameters:
+        - name: refresh
+          in: query
+          description: When true, bypasses the bridge TTL cache and re-queries live agy models
+          schema:
+            type: boolean
+            default: false
       responses:
         "200":
           description: Available models
@@ -711,6 +772,12 @@ components:
         isWorkspaceOnly:
           type: boolean
           default: false
+        pinned:
+          type: boolean
+          default: false
+        starred:
+          type: boolean
+          default: false
 
     ConversationSummary:
       type: object
@@ -853,6 +920,16 @@ components:
           type: string
         displayName:
           type: string
+        family:
+          type: string
+          nullable: true
+        effort:
+          type: string
+          enum: [low, medium, high, xhigh, max]
+          nullable: true
+        provider:
+          type: string
+          nullable: true
         availableOnLiveAgy2:
           type: boolean
           default: true

@@ -1,33 +1,45 @@
 package com.pocketagy.app.ui.theme
 
+import androidx.annotation.FontRes
 import androidx.compose.material3.Typography
+import androidx.compose.ui.text.ExperimentalTextApi
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.Font
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontVariation
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.sp
 import com.pocketagy.app.R
 
-val PlusJakartaSansFamily = FontFamily(
-    Font(R.font.plus_jakarta_sans, FontWeight.Normal),
-    Font(R.font.plus_jakarta_sans, FontWeight.Medium),
-    Font(R.font.plus_jakarta_sans, FontWeight.SemiBold),
-    Font(R.font.plus_jakarta_sans, FontWeight.Bold),
+@OptIn(ExperimentalTextApi::class)
+private fun variableFontFamily(@FontRes resId: Int): FontFamily = FontFamily(
+    Font(
+        resId = resId,
+        weight = FontWeight.Normal,
+        variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.Normal.weight)),
+    ),
+    Font(
+        resId = resId,
+        weight = FontWeight.Medium,
+        variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.Medium.weight)),
+    ),
+    Font(
+        resId = resId,
+        weight = FontWeight.SemiBold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.SemiBold.weight)),
+    ),
+    Font(
+        resId = resId,
+        weight = FontWeight.Bold,
+        variationSettings = FontVariation.Settings(FontVariation.weight(FontWeight.Bold.weight)),
+    ),
 )
 
-val NewsreaderSerifFamily = FontFamily(
-    Font(R.font.newsreader, FontWeight.Normal),
-    Font(R.font.newsreader, FontWeight.Medium),
-    Font(R.font.newsreader, FontWeight.SemiBold),
-    Font(R.font.newsreader, FontWeight.Bold),
-)
+val PlusJakartaSansFamily: FontFamily = variableFontFamily(R.font.plus_jakarta_sans)
 
-val JetBrainsMonoFamily = FontFamily(
-    Font(R.font.jetbrains_mono, FontWeight.Normal),
-    Font(R.font.jetbrains_mono, FontWeight.Medium),
-    Font(R.font.jetbrains_mono, FontWeight.SemiBold),
-    Font(R.font.jetbrains_mono, FontWeight.Bold),
-)
+val NewsreaderSerifFamily: FontFamily = variableFontFamily(R.font.newsreader)
+
+val JetBrainsMonoFamily: FontFamily = variableFontFamily(R.font.jetbrains_mono)
 
 fun fontFamilyFor(choice: AppFontFamily): FontFamily = when (choice) {
     AppFontFamily.SYSTEM -> FontFamily.SansSerif

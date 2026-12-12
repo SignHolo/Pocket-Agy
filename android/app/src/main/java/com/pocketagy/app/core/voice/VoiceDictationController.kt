@@ -35,7 +35,7 @@ class VoiceDictationController(
             return
         }
 
-        stopListening()
+        cancelAndDestroy()
 
         val speechRecognizer = SpeechRecognizer.createSpeechRecognizer(context)
         recognizer = speechRecognizer
@@ -61,6 +61,7 @@ class VoiceDictationController(
                 override fun onError(error: Int) {
                     isListening = false
                     onListeningChanged(false)
+                    releaseRecognizer()
                     val message = mapError(error)
                     if (message != null) {
                         onError(message)
@@ -74,6 +75,7 @@ class VoiceDictationController(
                         ?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                         ?.firstOrNull()
                         .orEmpty()
+                    releaseRecognizer()
                     if (best.isNotBlank()) {
                         onFinal(best)
                     }
@@ -108,16 +110,29 @@ class VoiceDictationController(
         speechRecognizer.startListening(intent)
     }
 
+    /**
+     * Signals end-of-speech gracefully so SpeechRecognizer flushes its final
+     * recognition hypothesis via `onResults` instead of dropping the trailing phrase.
+     */
     fun stopListening() {
         isListening = false
         runCatching { recognizer?.stopListening() }
+    }
+
+    fun cancelAndDestroy() {
+        isListening = false
         runCatching { recognizer?.cancel() }
-        runCatching { recognizer?.destroy() }
-        recognizer = null
+        releaseRecognizer()
     }
 
     fun destroy() {
-        stopListening()
+        cancelAndDestroy()
+    }
+
+    private fun releaseRecognizer() {
+        val current = recognizer
+        recognizer = null
+        runCatching { current?.destroy() }
     }
 
     private fun mapError(code: Int): String? = when (code) {

@@ -27,6 +27,23 @@ export interface TranscriptStep {
   readonly toolCalls: readonly ToolCallItem[];
 }
 
+export interface ReadTranscriptPageOptions {
+  readonly afterStepIndex?: number | undefined;
+  readonly beforeStepIndex?: number | undefined;
+  readonly limit?: number | undefined;
+}
+
+export interface TranscriptSnapshot {
+  readonly steps: TranscriptStep[];
+  readonly hasMore: boolean;
+  readonly byteOffset: number;
+  readonly fileIno: number | null;
+  readonly size: number;
+  readonly mtimeMs: number;
+  readonly etag: string;
+  readonly stepSignatures: Map<number, string>;
+}
+
 interface RawToolCall {
   id?: unknown;
   name?: unknown;
@@ -53,6 +70,9 @@ interface RawTranscriptLine {
   toolCalls?: unknown;
   role?: unknown;
 }
+
+const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_CACHE_ENTRIES = 32;
 
 export function assertSafeConversationId(
   conversationId: string,
@@ -89,6 +109,16 @@ export function assertSafeConversationId(
       throw new Error(`Invalid conversationId: ${conversationId}`);
     }
   }
+}
+
+export function computeStepSignature(step: TranscriptStep): string {
+  const toolSig = step.toolCalls
+    .map(
+      (tc) =>
+        `${tc.id ?? ""}:${tc.name}:${tc.status}:${tc.summary ?? ""}:${tc.outputPreview?.length ?? 0}`,
+    )
+    .join("|");
+  return `${step.status}:${step.content?.length ?? -1}:${step.thinking?.length ?? -1}:${step.content?.slice(-24) ?? ""}:${toolSig}`;
 }
 
 function unwrapMaybeJsonString(value: unknown): string | null {
@@ -326,8 +356,228 @@ export function getTranscriptPath(
   );
 }
 
+interface CachedTranscriptEntry {
+  readonly filePath: string;
+  byteOffset: number;
+  fileIno: number | null;
+  mtimeMs: number;
+  size: number;
+  partialLine: string;
+  decoder: StringDecoder;
+  stepsByIndex: Map<number, TranscriptStep>;
+  stepSignatures: Map<number, string>;
+  sortedStepsCache: TranscriptStep[] | null;
+}
+
 /**
- * Reads and filters transcript steps from `<brainDir>/<conversationId>/.system_generated/logs/transcript.jsonl`.
+ * Shared incremental byte-offset cache for `transcript.jsonl` files across REST, Artifacts,
+ * and StreamHub. Eliminates redundant 2x-4x full-file reads and JSON parses per open.
+ */
+export class TranscriptStore {
+  private readonly entries = new Map<string, CachedTranscriptEntry>();
+
+  public async readSnapshot(
+    brainDir: string,
+    conversationId: string,
+    options: ReadTranscriptPageOptions = {},
+  ): Promise<TranscriptSnapshot> {
+    const filePath = getTranscriptPath(brainDir, conversationId);
+    const cacheKey = filePath;
+
+    let stats: fsSync.Stats;
+    try {
+      stats = await fs.stat(filePath);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        this.entries.delete(cacheKey);
+        return {
+          steps: [],
+          hasMore: false,
+          byteOffset: 0,
+          fileIno: null,
+          size: 0,
+          mtimeMs: 0,
+          etag: 'W/"empty"',
+          stepSignatures: new Map(),
+        };
+      }
+      throw err;
+    }
+
+    let entry = this.entries.get(cacheKey);
+    const inoChanged =
+      entry !== undefined && entry.fileIno !== null && stats.ino !== entry.fileIno;
+    const truncated = entry !== undefined && stats.size < entry.byteOffset;
+
+    if (!entry || inoChanged || truncated) {
+      entry = {
+        filePath,
+        byteOffset: 0,
+        fileIno: stats.ino,
+        mtimeMs: stats.mtimeMs,
+        size: 0,
+        partialLine: "",
+        decoder: new StringDecoder("utf8"),
+        stepsByIndex: new Map(),
+        stepSignatures: new Map(),
+        sortedStepsCache: null,
+      };
+      this.touchEntry(cacheKey, entry);
+    } else {
+      // Refresh LRU position
+      this.touchEntry(cacheKey, entry);
+    }
+
+    if (stats.size > entry.byteOffset) {
+      await this.readDeltaIntoEntry(entry, stats.size);
+    }
+    entry.size = stats.size;
+    entry.mtimeMs = stats.mtimeMs;
+    entry.fileIno = stats.ino;
+
+    if (!entry.sortedStepsCache) {
+      entry.sortedStepsCache = Array.from(entry.stepsByIndex.values()).sort(
+        (a, b) => a.stepIndex - b.stepIndex,
+      );
+    }
+
+    const filtered = sliceTranscriptSteps(entry.sortedStepsCache, options);
+    const etag = `W/"${stats.size}-${Math.trunc(stats.mtimeMs)}-${options.afterStepIndex ?? -1}-${options.beforeStepIndex ?? "end"}-${options.limit ?? "all"}"`;
+
+    return {
+      steps: filtered.steps,
+      hasMore: filtered.hasMore,
+      byteOffset: entry.byteOffset,
+      fileIno: entry.fileIno,
+      size: stats.size,
+      mtimeMs: stats.mtimeMs,
+      etag,
+      stepSignatures: new Map(entry.stepSignatures),
+    };
+  }
+
+  public invalidate(brainDir: string, conversationId: string): void {
+    try {
+      const filePath = getTranscriptPath(brainDir, conversationId);
+      this.entries.delete(filePath);
+    } catch {
+      // Ignore invalid id
+    }
+  }
+
+  private touchEntry(key: string, entry: CachedTranscriptEntry): void {
+    this.entries.delete(key);
+    this.entries.set(key, entry);
+    while (this.entries.size > MAX_CACHE_ENTRIES) {
+      const oldestKey = this.entries.keys().next().value;
+      if (oldestKey === undefined) {
+        break;
+      }
+      this.entries.delete(oldestKey);
+    }
+  }
+
+  private async readDeltaIntoEntry(
+    entry: CachedTranscriptEntry,
+    targetSize: number,
+  ): Promise<void> {
+    const handle = await fs.open(entry.filePath, "r");
+    const chunkBuffer = Buffer.allocUnsafe(
+      Math.min(READ_CHUNK_BYTES, Math.max(1, targetSize - entry.byteOffset)),
+    );
+    let mutated = false;
+
+    try {
+      while (entry.byteOffset < targetSize) {
+        const toRead = Math.min(chunkBuffer.length, targetSize - entry.byteOffset);
+        const { bytesRead } = await handle.read(
+          chunkBuffer,
+          0,
+          toRead,
+          entry.byteOffset,
+        );
+        if (bytesRead === 0) {
+          break;
+        }
+        entry.byteOffset += bytesRead;
+        const decoded = entry.decoder.write(chunkBuffer.subarray(0, bytesRead));
+        const combined = entry.partialLine + decoded;
+        const lines = combined.split(/\r?\n/);
+        const trailing = lines.pop() ?? "";
+
+        for (const line of lines) {
+          const parsed = parseTranscriptLine(line);
+          if (parsed) {
+            entry.stepsByIndex.set(parsed.stepIndex, parsed);
+            entry.stepSignatures.set(parsed.stepIndex, computeStepSignature(parsed));
+            mutated = true;
+          }
+        }
+
+        if (entry.byteOffset >= targetSize && trailing.trim().length > 0) {
+          const trailingStep = parseTranscriptLine(trailing);
+          if (trailingStep !== null) {
+            entry.stepsByIndex.set(trailingStep.stepIndex, trailingStep);
+            entry.stepSignatures.set(
+              trailingStep.stepIndex,
+              computeStepSignature(trailingStep),
+            );
+            entry.partialLine = "";
+            mutated = true;
+          } else {
+            entry.partialLine = trailing;
+          }
+        } else {
+          entry.partialLine = trailing;
+        }
+      }
+    } finally {
+      await handle.close();
+    }
+
+    if (mutated) {
+      entry.sortedStepsCache = null;
+    }
+  }
+}
+
+export function sliceTranscriptSteps(
+  sortedSteps: readonly TranscriptStep[],
+  options: ReadTranscriptPageOptions = {},
+): { steps: TranscriptStep[]; hasMore: boolean } {
+  const afterStepIndex = options.afterStepIndex ?? -1;
+  const beforeStepIndex = options.beforeStepIndex;
+  const limit = options.limit;
+
+  let filtered = sortedSteps.filter((step) => {
+    if (afterStepIndex >= 0 && step.stepIndex <= afterStepIndex) {
+      return false;
+    }
+    if (beforeStepIndex !== undefined && step.stepIndex >= beforeStepIndex) {
+      return false;
+    }
+    return true;
+  });
+
+  let hasMore = false;
+  if (limit !== undefined && limit > 0 && filtered.length > limit) {
+    hasMore = true;
+    // When paginating backward (beforeStepIndex) or reading tail without afterStepIndex,
+    // return the newest `limit` steps in ascending order. When reading forward after a cursor,
+    // return the earliest `limit` steps after the cursor.
+    if (afterStepIndex >= 0 && beforeStepIndex === undefined) {
+      filtered = filtered.slice(0, limit);
+    } else {
+      filtered = filtered.slice(filtered.length - limit);
+    }
+  }
+
+  return { steps: [...filtered], hasMore };
+}
+
+/**
+ * Reads and filters deduplicated transcript steps from
+ * `<brainDir>/<conversationId>/.system_generated/logs/transcript.jsonl`.
  */
 export async function readTranscript(
   brainDir: string,
@@ -345,16 +595,15 @@ export async function readTranscript(
     throw err;
   }
 
-  const steps: TranscriptStep[] = [];
+  const byIndex = new Map<number, TranscriptStep>();
   for (const line of rawText.split(/\r?\n/)) {
     const parsed = parseTranscriptLine(line);
     if (parsed && parsed.stepIndex > afterStepIndex) {
-      steps.push(parsed);
+      byIndex.set(parsed.stepIndex, parsed);
     }
   }
 
-  steps.sort((a, b) => a.stepIndex - b.stepIndex);
-  return steps;
+  return Array.from(byIndex.values()).sort((a, b) => a.stepIndex - b.stepIndex);
 }
 
 /**
@@ -396,24 +645,30 @@ export interface TranscriptWatcherOptions {
   readonly brainDir: string;
   readonly conversationId: string;
   readonly afterStepIndex?: number;
+  readonly initialByteOffset?: number;
+  readonly initialFileIno?: number | null;
+  readonly initialStepSignatures?: ReadonlyMap<number, string>;
   readonly pollIntervalMs?: number;
   readonly onStep: (step: TranscriptStep) => void;
   readonly onError?: (error: unknown) => void;
 }
 
 /**
- * Tails `transcript.jsonl` incrementally using byte-offset reads, `fs.watch`,
- * and a configurable polling interval fallback.
+ * Tails `transcript.jsonl` incrementally using bounded 64KB chunked reads,
+ * `fs.watch`, inode/truncation recovery, and content-signature change detection
+ * (emitting both new steps AND updated in-place step transitions like RUNNING -> DONE).
  */
 export class TranscriptWatcher {
   private readonly filePath: string;
   private readonly logsDir: string;
-  private readonly pollIntervalMs: number;
+  private pollIntervalMs: number;
   private readonly onStep: (step: TranscriptStep) => void;
   private readonly onError: ((error: unknown) => void) | undefined;
 
-  private lastEmittedStepIndex: number;
-  private byteOffset = 0;
+  private readonly minStepIndex: number;
+  private byteOffset: number;
+  private fileIno: number | null;
+  private readonly emittedSignatures: Map<number, string>;
   private partialLine = "";
   private decoder = new StringDecoder("utf8");
   private watcher: fsSync.FSWatcher | null = null;
@@ -427,7 +682,10 @@ export class TranscriptWatcher {
     this.filePath = getTranscriptPath(options.brainDir, options.conversationId);
     this.logsDir = path.dirname(this.filePath);
     this.pollIntervalMs = options.pollIntervalMs ?? 1000;
-    this.lastEmittedStepIndex = options.afterStepIndex ?? -1;
+    this.minStepIndex = options.afterStepIndex ?? -1;
+    this.byteOffset = options.initialByteOffset ?? 0;
+    this.fileIno = options.initialFileIno ?? null;
+    this.emittedSignatures = new Map(options.initialStepSignatures ?? []);
     this.onStep = options.onStep;
     this.onError = options.onError;
   }
@@ -439,11 +697,8 @@ export class TranscriptWatcher {
     this.started = true;
     this.stopped = false;
 
-    this.ensureWatcher();
-    this.pollTimer = setInterval(() => {
-      void this.readNewBytes();
-    }, this.pollIntervalMs);
-
+    void this.ensureWatcherAsync();
+    this.resetPollTimer();
     void this.readNewBytes();
   }
 
@@ -459,24 +714,61 @@ export class TranscriptWatcher {
     }
   }
 
-  private ensureWatcher(): void {
+  public nudge(): void {
+    if (!this.stopped) {
+      void this.readNewBytes();
+    }
+  }
+
+  public setPollInterval(intervalMs: number): void {
+    const clamped = Math.max(40, intervalMs);
+    if (clamped === this.pollIntervalMs) {
+      return;
+    }
+    this.pollIntervalMs = clamped;
+    if (this.started && !this.stopped) {
+      this.resetPollTimer();
+    }
+  }
+
+  private resetPollTimer(): void {
+    if (this.pollTimer !== null) {
+      clearInterval(this.pollTimer);
+    }
+    this.pollTimer = setInterval(() => {
+      void this.readNewBytes();
+    }, this.pollIntervalMs);
+    this.pollTimer.unref();
+  }
+
+  private async ensureWatcherAsync(): Promise<void> {
     if (this.stopped || this.watcher !== null) {
       return;
     }
-    if (!fsSync.existsSync(this.logsDir)) {
+    try {
+      await fs.access(this.logsDir);
+    } catch {
+      return;
+    }
+    if (this.stopped || this.watcher !== null) {
       return;
     }
     try {
       this.watcher = fsSync.watch(
         this.logsDir,
         { persistent: false },
-        (_eventType, filename) => {
+        (eventType, filename) => {
           if (
             filename === null ||
             filename === undefined ||
             filename === "transcript.jsonl"
           ) {
-            void this.readNewBytes();
+            if (eventType === "rename") {
+              // Force inode check on atomic replacement
+              void this.readNewBytes();
+            } else {
+              void this.readNewBytes();
+            }
           }
         },
       );
@@ -491,6 +783,24 @@ export class TranscriptWatcher {
     }
   }
 
+  private maybeEmitStep(step: TranscriptStep): void {
+    const sig = computeStepSignature(step);
+    const prevSig = this.emittedSignatures.get(step.stepIndex);
+    if (prevSig !== undefined) {
+      // Emit update if status/content/tools changed for an already-known stepIndex
+      if (prevSig !== sig) {
+        this.emittedSignatures.set(step.stepIndex, sig);
+        this.onStep(step);
+      }
+      return;
+    }
+    // New stepIndex not seen before
+    this.emittedSignatures.set(step.stepIndex, sig);
+    if (step.stepIndex > this.minStepIndex) {
+      this.onStep(step);
+    }
+  }
+
   private async readNewBytes(): Promise<void> {
     if (this.stopped) {
       return;
@@ -502,7 +812,9 @@ export class TranscriptWatcher {
 
     this.reading = true;
     try {
-      this.ensureWatcher();
+      if (this.watcher === null) {
+        await this.ensureWatcherAsync();
+      }
 
       let stats: fsSync.Stats;
       try {
@@ -514,69 +826,70 @@ export class TranscriptWatcher {
         throw err;
       }
 
-      if (stats.size < this.byteOffset) {
+      const inoChanged = this.fileIno !== null && stats.ino !== this.fileIno;
+      if (inoChanged || stats.size < this.byteOffset) {
         this.byteOffset = 0;
         this.partialLine = "";
         this.decoder = new StringDecoder("utf8");
+        this.fileIno = stats.ino;
+      } else if (this.fileIno === null) {
+        this.fileIno = stats.ino;
       }
 
       if (stats.size === this.byteOffset) {
         return;
       }
 
-      const bytesToRead = stats.size - this.byteOffset;
-      const buffer = Buffer.allocUnsafe(bytesToRead);
       const handle = await fs.open(this.filePath, "r");
-      let totalRead = 0;
+      const chunkBuffer = Buffer.allocUnsafe(
+        Math.min(READ_CHUNK_BYTES, Math.max(1, stats.size - this.byteOffset)),
+      );
+
       try {
-        while (totalRead < bytesToRead) {
+        while (this.byteOffset < stats.size && !this.stopped) {
+          const toRead = Math.min(chunkBuffer.length, stats.size - this.byteOffset);
           const { bytesRead } = await handle.read(
-            buffer,
-            totalRead,
-            bytesToRead - totalRead,
-            this.byteOffset + totalRead,
+            chunkBuffer,
+            0,
+            toRead,
+            this.byteOffset,
           );
           if (bytesRead === 0) {
             break;
           }
-          totalRead += bytesRead;
+          this.byteOffset += bytesRead;
+
+          const chunk = this.decoder.write(chunkBuffer.subarray(0, bytesRead));
+          const combined = this.partialLine + chunk;
+          const lines = combined.split(/\r?\n/);
+          const trailing = lines.pop() ?? "";
+
+          for (const line of lines) {
+            if (this.stopped) {
+              break;
+            }
+            const step = parseTranscriptLine(line);
+            if (step) {
+              this.maybeEmitStep(step);
+            }
+          }
+
+          if (this.byteOffset >= stats.size && trailing.trim().length > 0) {
+            const trailingStep = parseTranscriptLine(trailing);
+            if (trailingStep !== null) {
+              this.partialLine = "";
+              if (!this.stopped) {
+                this.maybeEmitStep(trailingStep);
+              }
+            } else {
+              this.partialLine = trailing;
+            }
+          } else {
+            this.partialLine = trailing;
+          }
         }
       } finally {
         await handle.close();
-      }
-
-      if (totalRead === 0) {
-        return;
-      }
-
-      this.byteOffset += totalRead;
-      const chunk = this.decoder.write(buffer.subarray(0, totalRead));
-      const combined = this.partialLine + chunk;
-      const lines = combined.split(/\r?\n/);
-
-      // Hold the trailing segment unless it already forms a complete JSON line.
-      const trailing = lines.pop() ?? "";
-      if (trailing.trim().length > 0) {
-        const trailingStep = parseTranscriptLine(trailing);
-        if (trailingStep !== null) {
-          this.partialLine = "";
-          lines.push(trailing);
-        } else {
-          this.partialLine = trailing;
-        }
-      } else {
-        this.partialLine = "";
-      }
-
-      for (const line of lines) {
-        if (this.stopped) {
-          break;
-        }
-        const step = parseTranscriptLine(line);
-        if (step && step.stepIndex > this.lastEmittedStepIndex) {
-          this.lastEmittedStepIndex = step.stepIndex;
-          this.onStep(step);
-        }
       }
     } catch (err) {
       if (!this.stopped) {

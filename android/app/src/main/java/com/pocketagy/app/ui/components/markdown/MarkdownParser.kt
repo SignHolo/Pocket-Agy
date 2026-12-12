@@ -25,7 +25,10 @@ data class TaskItem(
 sealed interface MdBlock {
     data class Heading(val level: Int, val text: String) : MdBlock
     data class Paragraph(val text: String) : MdBlock
-    data class BulletList(val items: List<String>) : MdBlock
+    data class BulletList(
+        val items: List<String>,
+        val indents: List<Int> = emptyList(),
+    ) : MdBlock
     data class TaskList(val items: List<TaskItem>) : MdBlock
     data class OrderedList(val start: Int, val items: List<String>) : MdBlock
     data class CodeBlock(val language: String?, val code: String) : MdBlock
@@ -82,7 +85,24 @@ object MarkdownParser {
 
         fun flushParagraph() {
             if (paragraphLines.isNotEmpty()) {
-                blocks += MdBlock.Paragraph(paragraphLines.joinToString("\n"))
+                val joined = buildString {
+                    paragraphLines.forEachIndexed { idx, rawLine ->
+                        if (idx > 0) {
+                            val prev = paragraphLines[idx - 1]
+                            val hardBreak = prev.endsWith("  ") || prev.endsWith("\\")
+                            append(if (hardBreak) '\n' else ' ')
+                        }
+                        val cleaned = rawLine.trimStart().let { s ->
+                            when {
+                                s.endsWith("\\") && idx < paragraphLines.lastIndex ->
+                                    s.dropLast(1).trimEnd()
+                                else -> s.trimEnd()
+                            }
+                        }
+                        append(cleaned)
+                    }
+                }
+                blocks += MdBlock.Paragraph(joined)
                 paragraphLines.clear()
             }
         }
@@ -216,18 +236,24 @@ object MarkdownParser {
                 continue
             }
 
-            // 8. Bullet list (-, *, +)
+            // 8. Bullet list (-, *, +) with optional nesting depth
             val bulletMatch = BULLET_REGEX.matchEntire(line)
             if (bulletMatch != null) {
                 flushParagraph()
                 val items = mutableListOf<String>()
+                val rawIndents = mutableListOf<Int>()
                 while (index < lines.size) {
-                    if (TASK_REGEX.matches(lines[index])) break
-                    val match = BULLET_REGEX.matchEntire(lines[index]) ?: break
+                    val raw = lines[index]
+                    if (TASK_REGEX.matches(raw)) break
+                    val match = BULLET_REGEX.matchEntire(raw) ?: break
+                    val leadingSpaces = raw.takeWhile { it == ' ' || it == '\t' }
+                        .sumOf { if (it == '\t') 4 else 1 }
                     items += match.groupValues[1].trim()
+                    rawIndents += (leadingSpaces / 2).coerceIn(0, 3)
                     index++
                 }
-                blocks += MdBlock.BulletList(items)
+                val normalizedIndents = if (rawIndents.any { it > 0 }) rawIndents else emptyList()
+                blocks += MdBlock.BulletList(items = items, indents = normalizedIndents)
                 continue
             }
 
@@ -246,8 +272,8 @@ object MarkdownParser {
                 continue
             }
 
-            // 10. Plain paragraph line
-            paragraphLines += line.trim()
+            // 10. Plain paragraph line (preserve trailing double-space for hard break detection)
+            paragraphLines += line.trimStart()
             index++
         }
 
@@ -287,6 +313,18 @@ object MarkdownParser {
                     flushPlain()
                     result += MdInline.Code(text.substring(i + 1, close))
                     i = close + 1
+                    continue
+                }
+            }
+
+            // Image link: ![alt](url) -> clickable link pill
+            if (ch == '!' && i + 1 < len && text[i + 1] == '[') {
+                val imgParsed = tryParseLink(text, i + 1, allowEmptyLabel = true)
+                if (imgParsed != null) {
+                    flushPlain()
+                    val link = imgParsed.first
+                    result += link.copy(label = link.label.ifBlank { "Image" })
+                    i = imgParsed.second
                     continue
                 }
             }
@@ -398,8 +436,26 @@ object MarkdownParser {
         return trimmed.split('|').map { it.trim() }
     }
 
-    private fun tryParseLink(text: String, startIndex: Int): Pair<MdInline.Link, Int>? {
-        val closeBracket = text.indexOf(']', startIndex = startIndex + 1)
+    private fun tryParseLink(
+        text: String,
+        startIndex: Int,
+        allowEmptyLabel: Boolean = false,
+    ): Pair<MdInline.Link, Int>? {
+        // Support inline code brackets inside link labels cleanly
+        var closeBracket = -1
+        var j = startIndex + 1
+        var inBacktick = false
+        while (j < text.length) {
+            val c = text[j]
+            if (c == '`') inBacktick = !inBacktick
+            else if (c == ']' && !inBacktick) {
+                closeBracket = j
+                break
+            } else if (c == '\n') {
+                return null
+            }
+            j++
+        }
         if (closeBracket < 0 || closeBracket + 1 >= text.length || text[closeBracket + 1] != '(') {
             return null
         }
@@ -417,7 +473,7 @@ object MarkdownParser {
         if (depth != 0) return null
         val label = text.substring(startIndex + 1, closeBracket)
         val url = text.substring(urlStart, cursor).trim()
-        if (label.isEmpty() || url.isEmpty()) return null
+        if ((!allowEmptyLabel && label.isEmpty()) || url.isEmpty()) return null
         return MdInline.Link(label = label, url = url) to (cursor + 1)
     }
 

@@ -1,5 +1,6 @@
 package com.pocketagy.app.core.model
 
+import androidx.compose.runtime.Immutable
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.JsonElement
@@ -25,6 +26,7 @@ enum class RunState {
     CANCELLING,
 }
 
+@Immutable
 @Serializable
 data class EngineCapabilities(
     val tokenStreaming: Boolean = false,
@@ -65,12 +67,21 @@ data class PairExchangeResponse(
     val protocolVersion: String,
 )
 
+@Immutable
 @Serializable
 data class ProjectItem(
     val id: String,
     val name: String,
     val folders: List<String> = emptyList(),
     val isWorkspaceOnly: Boolean = false,
+    val pinned: Boolean = false,
+    val starred: Boolean = false,
+)
+
+@Serializable
+data class UpdateProjectRequest(
+    val pinned: Boolean? = null,
+    val starred: Boolean? = null,
 )
 
 @Serializable
@@ -78,6 +89,7 @@ data class ProjectsResponse(
     val projects: List<ProjectItem> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ConversationSummary(
     val id: String,
@@ -100,6 +112,7 @@ data class ConversationsResponse(
     val nextPageToken: String? = null,
 )
 
+@Immutable
 @Serializable
 data class ToolCallItem(
     val id: String? = null,
@@ -110,6 +123,7 @@ data class ToolCallItem(
     val status: String = "done",
 )
 
+@Immutable
 @Serializable
 data class TranscriptStep(
     val stepIndex: Int,
@@ -123,6 +137,7 @@ data class TranscriptStep(
     val toolCalls: List<ToolCallItem> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ArtifactItem(
     val path: String,
@@ -132,6 +147,7 @@ data class ArtifactItem(
     val updatedAt: String,
 )
 
+@Immutable
 @Serializable
 data class QuotaBucket(
     val id: String,
@@ -213,12 +229,15 @@ data class SendMessageResponse(
     val conversationId: String = "",
 )
 
+@Immutable
 @Serializable
 data class TranscriptResponse(
     val conversationId: String,
     val steps: List<TranscriptStep> = emptyList(),
+    val hasMore: Boolean = false,
 )
 
+@Immutable
 @Serializable
 data class SubagentItem(
     val id: String,
@@ -226,6 +245,7 @@ data class SubagentItem(
     val status: String = "done",
 )
 
+@Immutable
 @Serializable
 data class ConversationOverview(
     val conversationId: String,
@@ -234,10 +254,14 @@ data class ConversationOverview(
     val subagents: List<SubagentItem> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class ModelOption(
     val id: String,
     val displayName: String,
+    val family: String? = null,
+    val effort: String? = null,
+    val provider: String? = null,
     val availableOnLiveAgy2: Boolean = true,
     val availableOnAcp: Boolean = true,
 )
@@ -247,12 +271,14 @@ data class ModelsResponse(
     val models: List<ModelOption> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class QuotaGroup(
     val name: String,
     val buckets: List<QuotaBucket> = emptyList(),
 )
 
+@Immutable
 @Serializable
 data class QuotaSnapshot(
     val fetchedAt: String = "",

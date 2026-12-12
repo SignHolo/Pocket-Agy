@@ -135,6 +135,8 @@ export async function listAutomations(
   return results.sort((a, b) => a.displayName.localeCompare(b.displayName));
 }
 
+let configWriteQueue: Promise<void> = Promise.resolve();
+
 export async function setAutomationEnabled(
   sidecarsDir: string,
   globalConfigPath: string,
@@ -148,33 +150,43 @@ export async function setAutomationEnabled(
     );
   }
 
-  const existing = await listAutomations(sidecarsDir, globalConfigPath);
-  const target = existing.find((item) => item.id === automationId);
-  if (!target) {
-    throw new AutomationNotFoundError(`Automation '${automationId}' was not found.`);
-  }
+  const runWrite = configWriteQueue.then(async () => {
+    const globalConfig = await readGlobalConfig(globalConfigPath);
+    const existing = await listAutomations(sidecarsDir, globalConfigPath);
+    const target = existing.find((item) => item.id === automationId);
+    if (!target) {
+      throw new AutomationNotFoundError(`Automation '${automationId}' was not found.`);
+    }
 
-  const globalConfig = await readGlobalConfig(globalConfigPath);
-  const sidecars =
-    globalConfig.sidecars && typeof globalConfig.sidecars === "object"
-      ? { ...globalConfig.sidecars }
-      : {};
-  sidecars[automationId] = {
-    ...(sidecars[automationId] ?? {}),
-    enabled,
-  };
-  const updatedConfig: GlobalConfigShape = {
-    ...globalConfig,
-    sidecars,
-  };
+    const sidecars =
+      globalConfig.sidecars && typeof globalConfig.sidecars === "object"
+        ? { ...globalConfig.sidecars }
+        : {};
+    sidecars[automationId] = {
+      ...(sidecars[automationId] ?? {}),
+      enabled,
+    };
+    const updatedConfig: GlobalConfigShape = {
+      ...globalConfig,
+      sidecars,
+    };
 
-  await fs.mkdir(path.dirname(globalConfigPath), { recursive: true });
-  const tmpPath = `${globalConfigPath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
-  await fs.writeFile(tmpPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, "utf8");
-  await fs.rename(tmpPath, globalConfigPath);
+    await fs.mkdir(path.dirname(globalConfigPath), { recursive: true });
+    const tmpPath = `${globalConfigPath}.${process.pid}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    try {
+      await fs.writeFile(tmpPath, `${JSON.stringify(updatedConfig, null, 2)}\n`, "utf8");
+      await fs.rename(tmpPath, globalConfigPath);
+    } catch (err) {
+      await fs.rm(tmpPath, { force: true }).catch(() => undefined);
+      throw err;
+    }
 
-  return {
-    ...target,
-    enabled,
-  };
+    return {
+      ...target,
+      enabled,
+    };
+  });
+
+  configWriteQueue = runWrite.then(() => undefined, () => undefined);
+  return runWrite;
 }

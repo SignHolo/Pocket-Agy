@@ -1,6 +1,9 @@
 package com.pocketagy.app.ui.overview
 
+import android.content.Intent
+import android.graphics.Bitmap
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -32,6 +35,7 @@ import androidx.compose.material.icons.rounded.Difference
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SmartToy
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,10 +60,12 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.style.TextOverflow
@@ -70,6 +76,8 @@ import com.pocketagy.app.core.model.ArtifactItem
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.SubagentItem
+import com.pocketagy.app.ui.common.HapticCue
+import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.components.markdown.CodeBlockCard
 import com.pocketagy.app.ui.components.markdown.MarkdownText
 import com.pocketagy.app.ui.theme.AcpBadgeAccent
@@ -91,6 +99,7 @@ fun OverviewBottomSheet(
     onOpenFiles: () -> Unit,
     onOpenArtifact: (String) -> Unit,
     onDismiss: () -> Unit,
+    onOpenModifiedFile: ((String) -> Unit)? = null,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = false)
     val artifacts = overview?.artifacts.orEmpty()
@@ -285,19 +294,46 @@ fun OverviewBottomSheet(
             } else {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     modifiedFiles.forEach { filePath ->
+                        val clickable = hasProject && onOpenModifiedFile != null
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.fillMaxWidth(),
+                            border = if (clickable) BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)) else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .then(
+                                    if (clickable) {
+                                        Modifier.clickable { onOpenModifiedFile?.invoke(filePath) }
+                                    } else {
+                                        Modifier
+                                    },
+                                ),
                         ) {
-                            Text(
-                                text = filePath,
-                                style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
-                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                Text(
+                                    text = filePath,
+                                    style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                if (clickable) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ChevronRight,
+                                        contentDescription = "Inspect file",
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -337,9 +373,12 @@ fun ArtifactReaderDialog(
     isLoading: Boolean,
     error: String?,
     onDismiss: () -> Unit,
+    imageBitmap: Bitmap? = null,
+    onOpenFileLink: ((String) -> Unit)? = null,
 ) {
     val clipboardManager = LocalClipboardManager.current
-    val haptics = LocalHapticFeedback.current
+    val context = LocalContext.current
+    val view = LocalView.current
     var copied by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) {
@@ -381,11 +420,32 @@ fun ArtifactReaderDialog(
                         }
                     },
                     actions = {
+                        if (!textContent.isNullOrBlank()) {
+                            IconButton(
+                                onClick = {
+                                    view.performPocketHaptic(HapticCue.TICK)
+                                    val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, name)
+                                        putExtra(Intent.EXTRA_TEXT, textContent)
+                                    }
+                                    runCatching {
+                                        context.startActivity(Intent.createChooser(shareIntent, "Share $name"))
+                                    }
+                                },
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Share,
+                                    contentDescription = "Share artifact",
+                                    tint = MaterialTheme.colorScheme.onSurface,
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = {
                                 val content = textContent ?: return@IconButton
                                 clipboardManager.setText(AnnotatedString(content))
-                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                view.performPocketHaptic(HapticCue.COPY)
                                 copied = true
                             },
                             enabled = !textContent.isNullOrBlank(),
@@ -460,6 +520,25 @@ fun ArtifactReaderDialog(
                         }
                     }
 
+                    imageBitmap != null -> {
+                        val composeBitmap = remember(imageBitmap) { imageBitmap.asImageBitmap() }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = composeBitmap,
+                                contentDescription = name,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .clip(RoundedCornerShape(12.dp)),
+                            )
+                        }
+                    }
+
                     textContent != null -> {
                         val isMarkdown = mimeType.equals("text/markdown", ignoreCase = true) ||
                             name.endsWith(".md", ignoreCase = true)
@@ -473,6 +552,7 @@ fun ArtifactReaderDialog(
                                 MarkdownText(
                                     markdown = textContent,
                                     color = MaterialTheme.colorScheme.onBackground,
+                                    onOpenFileLink = onOpenFileLink,
                                 )
                             } else {
                                 CodeBlockCard(
