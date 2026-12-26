@@ -24,10 +24,12 @@ export interface ExchangeResult {
 
 export interface PairingManagerOptions {
   readonly pinTtlMs?: number | undefined;
+  readonly maxPinAttempts?: number | undefined;
   readonly storageFilePath?: string | undefined;
 }
 
 const DEFAULT_PIN_TTL_MS = 5 * 60 * 1000;
+const DEFAULT_MAX_PIN_ATTEMPTS = 5;
 
 const persistedDeviceSchema = z.object({
   deviceId: z.string().min(1),
@@ -61,8 +63,10 @@ function timingSafeEqualString(a: string, b: string): boolean {
  */
 export class PairingManager {
   private readonly pinTtlMs: number;
+  private readonly maxPinAttempts: number;
   private readonly storageFilePath: string | undefined;
   private activeChallenge: PairingChallenge | null = null;
+  private failedPinAttempts = 0;
   private readonly devicesByHash = new Map<string, PairedDevice>();
   private writeQueue: Promise<void> = Promise.resolve();
   private lastSeenPersistedAtMs = 0;
@@ -70,12 +74,15 @@ export class PairingManager {
   public constructor(optionsOrPinTtlMs?: number | PairingManagerOptions) {
     if (typeof optionsOrPinTtlMs === "number") {
       this.pinTtlMs = optionsOrPinTtlMs;
+      this.maxPinAttempts = DEFAULT_MAX_PIN_ATTEMPTS;
       this.storageFilePath = undefined;
     } else if (optionsOrPinTtlMs) {
       this.pinTtlMs = optionsOrPinTtlMs.pinTtlMs ?? DEFAULT_PIN_TTL_MS;
+      this.maxPinAttempts = Math.max(1, optionsOrPinTtlMs.maxPinAttempts ?? DEFAULT_MAX_PIN_ATTEMPTS);
       this.storageFilePath = optionsOrPinTtlMs.storageFilePath;
     } else {
       this.pinTtlMs = DEFAULT_PIN_TTL_MS;
+      this.maxPinAttempts = DEFAULT_MAX_PIN_ATTEMPTS;
       this.storageFilePath = undefined;
     }
   }
@@ -149,6 +156,7 @@ export class PairingManager {
       pin,
       expiresAt: nowMs + this.pinTtlMs,
     };
+    this.failedPinAttempts = 0;
     return this.activeChallenge;
   }
 
@@ -232,15 +240,22 @@ export class PairingManager {
     const challenge = this.activeChallenge;
     if (!challenge || challenge.expiresAt <= nowMs) {
       this.activeChallenge = null;
+      this.failedPinAttempts = 0;
       return null;
     }
 
     if (!timingSafeEqualString(pin.trim(), challenge.pin)) {
+      this.failedPinAttempts += 1;
+      if (this.failedPinAttempts >= this.maxPinAttempts) {
+        this.activeChallenge = null;
+        this.failedPinAttempts = 0;
+      }
       return null;
     }
 
     // Single-use PIN: burn immediately on successful exchange
     this.activeChallenge = null;
+    this.failedPinAttempts = 0;
 
     const deviceId = crypto.randomUUID();
     const accessToken = `pagy_${crypto.randomBytes(32).toString("base64url")}`;

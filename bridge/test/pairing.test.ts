@@ -50,6 +50,20 @@ describe("PairingManager", () => {
     expect(manager.exchangePin(challenge.pin, "Late Device", 11_000)).toBeNull();
   });
 
+  it("burns the active pairing PIN after repeated failed attempts", () => {
+    const manager = new PairingManager({ pinTtlMs: 60_000, maxPinAttempts: 3 });
+    const challenge = manager.getOrCreateChallenge(10_000);
+    const wrongPin = challenge.pin === "000000" ? "111111" : "000000";
+
+    expect(manager.exchangePin(wrongPin, "Guess 1", 10_100)).toBeNull();
+    expect(manager.exchangePin(wrongPin, "Guess 2", 10_200)).toBeNull();
+    expect(manager.exchangePin(wrongPin, "Guess 3", 10_300)).toBeNull();
+
+    // Even the real PIN is rejected once attempts are exhausted
+    expect(manager.exchangePin(challenge.pin, "Real Device", 10_400)).toBeNull();
+    expect(manager.getOrCreateChallenge(10_500).expiresAt).toBe(70_500);
+  });
+
   it("supports refreshChallenge and buildPairingUri", () => {
     const manager = new PairingManager({ pinTtlMs: 60_000 });
     const first = manager.getOrCreateChallenge(1_000);

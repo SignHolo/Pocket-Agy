@@ -1,5 +1,5 @@
 # Requires Administrator privileges.
-# Opens TCP port 7842 for Pocket Agy Bridge on Private networks only (e.g. home LAN 192.168.1.0/24).
+# Opens TCP port 7842 for Pocket Agy Bridge on Private networks only (home LAN).
 
 param(
   [int]$Port = 7842,
@@ -21,4 +21,8 @@ New-NetFirewallRule `
   -Profile Private `
   -Description "Allows Pocket Agy Android app on private LAN Wi-Fi to reach the local host bridge."
 
-Write-Host "Done! Verify from phone browser: http://192.168.1.6:$Port/health"
+$lanIp = (Get-NetIPAddress -AddressFamily IPv4 -InterfaceAlias "Wi-Fi*","Ethernet*" -ErrorAction SilentlyContinue |
+  Where-Object { $_.IPAddress -notlike "169.254.*" } |
+  Select-Object -First 1 -ExpandProperty IPAddress)
+if (-not $lanIp) { $lanIp = "<your-laptop-lan-ip>" }
+Write-Host "Done! Verify from phone browser: http://${lanIp}:$Port/health"
