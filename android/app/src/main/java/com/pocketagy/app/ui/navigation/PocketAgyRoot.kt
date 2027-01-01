@@ -14,6 +14,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,29 +24,40 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.FormatQuote
 import androidx.compose.material.icons.rounded.Image
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.ModalNavigationDrawer
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberDrawerState
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -53,6 +65,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -60,8 +73,11 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pocketagy.app.core.model.ActivityPhase
 import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.RunState
+import com.pocketagy.app.core.model.TranscriptStep
+import com.pocketagy.app.core.model.WorkspaceFileEntry
 import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.voice.VoiceDictationController
 import com.pocketagy.app.core.voice.mergeDictatedText
@@ -70,19 +86,26 @@ import com.pocketagy.app.ui.automations.AutomationsScreen
 import com.pocketagy.app.ui.chat.ChatScreen
 import com.pocketagy.app.ui.chat.acp.AcpElicitationSheet
 import com.pocketagy.app.ui.chat.acp.AcpPermissionSheet
+import com.pocketagy.app.ui.components.ImageLightboxDialog
 import com.pocketagy.app.ui.drawer.ConversationAction
 import com.pocketagy.app.ui.drawer.ConversationActionsSheet
 import com.pocketagy.app.ui.drawer.DrawerConversationItem
 import com.pocketagy.app.ui.drawer.DrawerProjectGroup
+import com.pocketagy.app.ui.drawer.HostProfileSwitcherSheet
 import com.pocketagy.app.ui.drawer.ProjectAction
 import com.pocketagy.app.ui.drawer.ProjectActionsSheet
 import com.pocketagy.app.ui.drawer.ProjectDrawerContent
+import com.pocketagy.app.ui.theme.StatusBackgroundTask
+import com.pocketagy.app.ui.theme.StatusWarning
 import com.pocketagy.app.ui.overview.ArtifactReaderDialog
 import com.pocketagy.app.ui.overview.OverviewBottomSheet
+import com.pocketagy.app.ui.overview.SubagentWorkDialog
 import com.pocketagy.app.ui.pairing.PairingScreen
 import com.pocketagy.app.ui.plugins.PluginsScreen
 import com.pocketagy.app.ui.plugins.PluginsTab
 import com.pocketagy.app.ui.settings.SettingsScreen
+import com.pocketagy.app.ui.timers.AkagiTimersScreen
+import com.pocketagy.app.ui.viewmodel.AkagiTimersViewModel
 import com.pocketagy.app.ui.viewmodel.AppUiState
 import com.pocketagy.app.ui.viewmodel.AppViewModel
 import com.pocketagy.app.ui.viewmodel.ChatViewModel
@@ -100,6 +123,7 @@ private enum class RootScreen {
     APPEARANCE,
     AUTOMATIONS,
     PLUGINS,
+    AKAGI_TIMERS,
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -109,11 +133,14 @@ fun PocketAgyRoot(
     onDeepLinkConsumed: () -> Unit,
     pendingConversationId: String? = null,
     onConversationDeepLinkConsumed: () -> Unit = {},
+    pendingOpenTimers: Boolean = false,
+    onOpenTimersConsumed: () -> Unit = {},
     appViewModel: AppViewModel = hiltViewModel(),
     chatViewModel: ChatViewModel = hiltViewModel(),
     pairingViewModel: PairingViewModel = hiltViewModel(),
     settingsViewModel: SettingsViewModel = hiltViewModel(),
     phase5ViewModel: Phase5ViewModel = hiltViewModel(),
+    akagiTimersViewModel: AkagiTimersViewModel = hiltViewModel(),
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -124,10 +151,17 @@ fun PocketAgyRoot(
     var returnScreen by rememberSaveable { mutableStateOf(RootScreen.CHAT) }
     var pluginsInitialTab by rememberSaveable { mutableStateOf(PluginsTab.INSTALLED) }
     var hasEvaluatedInitialRoute by rememberSaveable { mutableStateOf(false) }
+    var showHostSwitcherSheet by remember { mutableStateOf(false) }
 
     val deviceName = remember { Build.MODEL ?: "Android" }
-    val hasAnyRunning = remember(appState.conversationsById) {
-        appState.conversationsById.values.any { it.runState == RunState.RUNNING }
+    val chatHasActiveWork by chatViewModel.hasActiveSessionWork.collectAsStateWithLifecycle()
+    val hasAnyRunning = remember(appState.conversationsById, chatHasActiveWork) {
+        chatHasActiveWork || appState.conversationsById.values.any {
+            it.runState == RunState.RUNNING ||
+                it.runState == RunState.CANCELLING ||
+                it.activityPhase == ActivityPhase.BACKGROUND_ONLY ||
+                it.activeBackgroundTaskCount > 0
+        }
     }
 
     // Lifecycle foreground sync & battery-safe background WebSocket pause
@@ -190,6 +224,14 @@ fun PocketAgyRoot(
         }
     }
 
+    LaunchedEffect(pendingOpenTimers, appState.isPaired) {
+        if (pendingOpenTimers && appState.isPaired) {
+            akagiTimersViewModel.refresh()
+            currentScreen = RootScreen.AKAGI_TIMERS
+            onOpenTimersConsumed()
+        }
+    }
+
     LaunchedEffect(appState.errorMessage) {
         val message = appState.errorMessage
         if (!message.isNullOrBlank()) {
@@ -201,7 +243,8 @@ fun PocketAgyRoot(
     BackHandler(
         enabled = currentScreen == RootScreen.SETTINGS ||
             currentScreen == RootScreen.AUTOMATIONS ||
-            currentScreen == RootScreen.PLUGINS,
+            currentScreen == RootScreen.PLUGINS ||
+            currentScreen == RootScreen.AKAGI_TIMERS,
     ) {
         currentScreen = RootScreen.CHAT
     }
@@ -226,6 +269,10 @@ fun PocketAgyRoot(
                 phase5ViewModel.loadAutomations()
                 currentScreen = RootScreen.AUTOMATIONS
             },
+            onNavigateToTimers = {
+                akagiTimersViewModel.refresh()
+                currentScreen = RootScreen.AKAGI_TIMERS
+            },
             onNavigateToPlugins = { tab ->
                 pluginsInitialTab = tab
                 phase5ViewModel.loadPluginsAndRuns()
@@ -242,6 +289,9 @@ fun PocketAgyRoot(
                 returnScreen = RootScreen.CHAT
                 currentScreen = RootScreen.PAIRING
             },
+            onOpenHostSwitcher = {
+                showHostSwitcherSheet = true
+            },
         )
 
         // Secondary screens animate crisply over the preserved Chat canvas
@@ -255,6 +305,7 @@ fun PocketAgyRoot(
                     pairingViewModel = pairingViewModel,
                     appViewModel = appViewModel,
                     deviceName = deviceName,
+                    savedProfileCount = appState.hostProfiles.size,
                     canNavigateBack = appState.isPaired || returnScreen != RootScreen.PAIRING,
                     onPaired = { currentScreen = RootScreen.CHAT },
                     onBack = { currentScreen = returnScreen },
@@ -276,7 +327,11 @@ fun PocketAgyRoot(
                         returnScreen = RootScreen.SETTINGS
                         currentScreen = RootScreen.APPEARANCE
                     },
+                    onOpenHostSwitcher = {
+                        showHostSwitcherSheet = true
+                    },
                     onOpenPairing = {
+                        pairingViewModel.prepareForNewHost()
                         returnScreen = RootScreen.SETTINGS
                         currentScreen = RootScreen.PAIRING
                     },
@@ -328,6 +383,45 @@ fun PocketAgyRoot(
                 )
             }
         }
+
+        AnimatedVisibility(
+            visible = currentScreen == RootScreen.AKAGI_TIMERS,
+            enter = fadeIn(tween(180)) + slideInHorizontally(tween(220)) { it / 6 },
+            exit = fadeOut(tween(150)) + slideOutHorizontally(tween(180)) { it / 6 },
+        ) {
+            Surface(modifier = Modifier.fillMaxSize()) {
+                AkagiTimersRoute(
+                    akagiTimersViewModel = akagiTimersViewModel,
+                    onOpenRoom = { roomId ->
+                        chatViewModel.openConversation(roomId)
+                        currentScreen = RootScreen.CHAT
+                    },
+                    onBack = { currentScreen = RootScreen.CHAT },
+                )
+            }
+        }
+
+        if (showHostSwitcherSheet) {
+            HostProfileSwitcherSheet(
+                profiles = appState.hostProfiles,
+                activeProfileId = appState.activeProfileId,
+                activeSocketState = appState.socketState,
+                onSelectProfile = { profileId ->
+                    appViewModel.switchHostProfile(profileId) {
+                        currentScreen = RootScreen.CHAT
+                    }
+                },
+                onToggleEndpoint = appViewModel::toggleProfileEndpoint,
+                onRenameProfile = appViewModel::renameHostProfile,
+                onRemoveProfile = appViewModel::removeHostProfile,
+                onPairAnotherHost = {
+                    pairingViewModel.prepareForNewHost()
+                    returnScreen = currentScreen
+                    currentScreen = RootScreen.PAIRING
+                },
+                onDismiss = { showHostSwitcherSheet = false },
+            )
+        }
     }
 }
 
@@ -341,10 +435,12 @@ private fun ChatWorkspaceHost(
     chatViewModel: ChatViewModel,
     phase5ViewModel: Phase5ViewModel,
     onNavigateToAutomations: () -> Unit,
+    onNavigateToTimers: () -> Unit,
     onNavigateToPlugins: (PluginsTab) -> Unit,
     onNavigateToAppearance: () -> Unit,
     onNavigateToSettings: () -> Unit,
     onNavigateToPairing: () -> Unit,
+    onOpenHostSwitcher: () -> Unit,
 ) {
     val context = LocalContext.current
     val chromeState by chatViewModel.chromeState.collectAsStateWithLifecycle()
@@ -358,6 +454,8 @@ private fun ChatWorkspaceHost(
     var showAttachSheet by remember { mutableStateOf(false) }
     var actionSheetItem by remember { mutableStateOf<DrawerConversationItem?>(null) }
     var projectActionSheetGroup by remember { mutableStateOf<DrawerProjectGroup?>(null) }
+    var quoteSourceText by remember { mutableStateOf<String?>(null) }
+    var rollbackConfirmStep by remember { mutableStateOf<TranscriptStep?>(null) }
 
     // Always-mounted ActivityResult launchers survive picker dismissal & config changes
     val photoPickerLauncher = rememberLauncherForActivityResult(
@@ -396,32 +494,51 @@ private fun ChatWorkspaceHost(
     }
     val activeProjectName = activeProject?.name ?: "All Workspaces"
 
-    val openFileCitation: (String) -> Unit = { rawUri ->
-        val decodedPath = extractDecodedFilePath(rawUri)
-        if (decodedPath != null) {
-            val normalized = decodedPath.replace('\\', '/')
-            if (normalized.contains("/brain/", ignoreCase = true) || normalized.startsWith("brain/", ignoreCase = true)) {
-                val artifactName = normalized.substringAfterLast('/')
-                if (artifactName.isNotBlank()) {
-                    chatViewModel.openArtifact(artifactName)
-                }
-            } else {
-                val resolved = resolveProjectAndRelativePath(
-                    absoluteOrRelativePath = normalized,
-                    activeProject = activeProject,
-                    allProjects = appState.projects,
-                )
-                if (resolved != null) {
-                    showFilesDialog = true
-                    phase5ViewModel.openProjectFile(resolved.first, resolved.second)
+    val latestActiveProject by rememberUpdatedState(activeProject)
+    val latestProjects by rememberUpdatedState(appState.projects)
+    val openFileCitation: (String) -> Unit = remember(chatViewModel, phase5ViewModel) {
+        { rawUri ->
+            val decodedPath = extractDecodedFilePath(rawUri)
+            if (decodedPath != null) {
+                val normalized = decodedPath.replace('\\', '/')
+                if (normalized.contains("/brain/", ignoreCase = true) || normalized.startsWith("brain/", ignoreCase = true)) {
+                    val artifactName = normalized.substringAfterLast('/')
+                    if (artifactName.isNotBlank()) {
+                        chatViewModel.openArtifact(artifactName)
+                    }
                 } else {
-                    chatViewModel.showMessage("Cannot open file outside the current workspace.")
+                    val resolved = resolveProjectAndRelativePath(
+                        absoluteOrRelativePath = normalized,
+                        activeProject = latestActiveProject,
+                        allProjects = latestProjects,
+                    )
+                    if (resolved != null) {
+                        val ext = resolved.second.substringAfterLast('.', "").lowercase()
+                        if (ext in WorkspaceFileEntry.IMAGE_EXTENSIONS) {
+                            chatViewModel.openProjectImageLightbox(resolved.first, resolved.second)
+                        } else {
+                            showFilesDialog = true
+                            phase5ViewModel.openProjectFile(resolved.first, resolved.second)
+                        }
+                    } else {
+                        chatViewModel.showMessage("Cannot open file outside the current workspace.")
+                    }
                 }
             }
         }
     }
 
-    val nowMillis = remember(drawerState.isOpen, appState.projectGroups) {
+    val drawerClosedThresholdPx = with(LocalDensity.current) { -316.dp.toPx() + 2f }
+    val isDrawerVisible by remember(drawerState, drawerClosedThresholdPx) {
+        derivedStateOf {
+            drawerState.isOpen ||
+                drawerState.targetValue == DrawerValue.Open ||
+                drawerState.isAnimationRunning ||
+                (!drawerState.currentOffset.isNaN() && drawerState.currentOffset > drawerClosedThresholdPx)
+        }
+    }
+
+    val nowMillis = remember(isDrawerVisible, appState.projectGroups) {
         System.currentTimeMillis()
     }
 
@@ -429,16 +546,17 @@ private fun ChatWorkspaceHost(
         drawerState = drawerState,
         gesturesEnabled = isForegroundScreen,
         drawerContent = {
+            val quota by appViewModel.quotaState.collectAsStateWithLifecycle()
             ProjectDrawerContent(
                 hostLabel = appState.hostLabel,
                 isConnected = appState.isConnected,
                 socketState = appState.socketState,
-                isDrawerOpen = drawerState.isOpen,
+                isDrawerOpen = isDrawerVisible,
                 isRefreshing = appState.isRefreshing,
                 onRefresh = { appViewModel.refreshAll(force = true) },
                 groups = appState.projectGroups,
                 activeConversationId = chromeState.activeConversationId,
-                quota = appState.quota,
+                quota = quota,
                 nowMillis = nowMillis,
                 onNewConversation = {
                     chatViewModel.startNewConversation()
@@ -448,6 +566,12 @@ private fun ChatWorkspaceHost(
                     scope.launch { drawerState.close() }
                     onNavigateToAutomations()
                 },
+                onOpenTimers = {
+                    scope.launch { drawerState.close() }
+                    onNavigateToTimers()
+                },
+                armedTimersCount = appState.armedTimersCount,
+                interruptedTimersCount = appState.interruptedTimersCount,
                 onOpenPlugins = {
                     scope.launch { drawerState.close() }
                     onNavigateToPlugins(PluginsTab.INSTALLED)
@@ -483,6 +607,11 @@ private fun ChatWorkspaceHost(
                     scope.launch { drawerState.close() }
                     onNavigateToPairing()
                 },
+                onOpenHostSwitcher = {
+                    scope.launch { drawerState.close() }
+                    onOpenHostSwitcher()
+                },
+                hostProfileCount = appState.hostProfiles.size,
             )
         },
     ) {
@@ -499,6 +628,8 @@ private fun ChatWorkspaceHost(
             },
             onShowAttachSheet = { showAttachSheet = true },
             onOpenFileLink = openFileCitation,
+            onRequestQuote = { text -> quoteSourceText = text },
+            onRequestRollback = { step -> rollbackConfirmStep = step },
         )
 
         if (showAttachSheet) {
@@ -547,10 +678,52 @@ private fun ChatWorkspaceHost(
             )
         }
 
+        quoteSourceText?.let { sourceText ->
+            QuoteSnippetSheet(
+                sourceText = sourceText,
+                onConfirmQuote = { snippet ->
+                    chatViewModel.addDraftQuote(snippet)
+                    quoteSourceText = null
+                },
+                onDismiss = { quoteSourceText = null },
+            )
+        }
+
+        rollbackConfirmStep?.let { targetStep ->
+            AlertDialog(
+                onDismissRequest = { rollbackConfirmStep = null },
+                title = { Text("Rollback & Edit Message?") },
+                text = {
+                    Text(
+                        "Rewinds this ACP conversation and tool history back to before this message and puts your prompt back in the composer as unsent.\n\nNote: File changes already written on disk remain inspectable in Review Diff.",
+                    )
+                },
+                confirmButton = {
+                    TextButton(
+                        onClick = {
+                            val idx = targetStep.stepIndex
+                            rollbackConfirmStep = null
+                            chatViewModel.rollbackToStep(idx, restoreToComposer = true)
+                        },
+                    ) {
+                        Text("Rollback & Edit", color = StatusWarning)
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = { rollbackConfirmStep = null }) {
+                        Text("Cancel")
+                    }
+                },
+            )
+        }
+
         ChatOverlaysHost(
             activeEngine = activeConversation?.engine ?: chromeState.selectedEngine,
             activeProjectId = activeProjectId,
             activeProjectName = activeProjectName,
+            selectedModelId = appState.selectedModelId,
+            selectedEffort = appState.selectedEffort,
+            defaultPermissionMode = appState.defaultPermissionMode,
             showOverviewSheet = showOverviewSheet,
             showDiffDialog = showDiffDialog,
             initialDiffFilePath = initialDiffFilePath,
@@ -596,6 +769,8 @@ private fun ChatContentSlot(
     onOpenOverview: () -> Unit,
     onShowAttachSheet: () -> Unit,
     onOpenFileLink: (String) -> Unit,
+    onRequestQuote: (String) -> Unit,
+    onRequestRollback: (TranscriptStep) -> Unit,
 ) {
     val context = LocalContext.current
     val chromeState by chatViewModel.chromeState.collectAsStateWithLifecycle()
@@ -650,9 +825,19 @@ private fun ChatContentSlot(
         socketState = appState.socketState,
         isOnline = appState.isOnline,
         hasAnyRunning = hasAnyRunning,
+        activityPhase = chromeState.activityPhase,
+        activeBackgroundTaskCount = chromeState.activeBackgroundTaskCount,
+        permissionMode = chromeState.permissionMode,
+        isPermissionModeFromSettings = chromeState.isPermissionModeFromSettings,
+        contextUsage = chromeState.contextUsage,
+        queuedMessages = chromeState.queuedMessages,
+        draftQuotes = draftState.quotes,
         awaitingDesktopInput = chromeState.awaitingDesktopInput,
         isPendingTurn = chromeState.isPendingTurn,
         steps = transcriptState.steps,
+        displayItems = transcriptState.displayItems,
+        hasOlderSteps = transcriptState.hasOlderSteps,
+        isLoadingOlder = transcriptState.isLoadingOlder,
         streamingStep = streamingStep,
         pendingMessages = transcriptState.pendingMessages,
         isLoadingTranscript = transcriptState.isLoading,
@@ -665,6 +850,7 @@ private fun ChatContentSlot(
         isRefreshingModels = appState.isRefreshingModels,
         selectedModelId = appState.selectedModelId,
         selectedEffort = appState.selectedEffort,
+        scrollToOpenKeyboard = appState.scrollToOpenKeyboard,
         snackbarMessage = chromeState.snackbarMessage,
         onDraftChange = chatViewModel::updateDraft,
         onRemoveAttachment = chatViewModel::removeAttachment,
@@ -685,7 +871,36 @@ private fun ChatContentSlot(
                 projectId = appState.selectedProjectId,
                 modelId = appState.selectedModelId,
                 effort = appState.selectedEffort,
+                defaultPermissionMode = appState.defaultPermissionMode,
             )
+        },
+        onSendDelayed = { delaySeconds ->
+            if (isListeningVoice) {
+                voiceController.stopListening()
+                isListeningVoice = false
+            }
+            chatViewModel.sendDelayedPrompt(
+                projectId = appState.selectedProjectId,
+                modelId = appState.selectedModelId,
+                effort = appState.selectedEffort,
+                delaySeconds = delaySeconds,
+            )
+        },
+        onSendQueuedNow = chatViewModel::sendQueuedNow,
+        onEditQueued = chatViewModel::editQueuedToComposer,
+        onCancelQueued = chatViewModel::cancelQueuedItem,
+        onSelectPermissionMode = chatViewModel::setPermissionMode,
+        onRemoveDraftQuote = chatViewModel::removeDraftQuote,
+        onQuoteText = onRequestQuote,
+        onRollbackStep = onRequestRollback,
+        onEditFollowUp = { text ->
+            val merged = if (draftState.draft.isBlank()) text else "${draftState.draft}\n$text"
+            chatViewModel.updateDraft(merged)
+        },
+        loadConversationMediaBitmap = chatViewModel::loadConversationMediaBitmap,
+        onOpenAttachmentLightbox = chatViewModel::openAttachmentLightbox,
+        onOpenLocalImageLightbox = { uri, fileName ->
+            chatViewModel.openLocalImageLightbox(context, uri, fileName)
         },
         onCancelTurn = chatViewModel::cancelTurn,
         onAttachStub = onShowAttachSheet,
@@ -707,6 +922,7 @@ private fun ChatContentSlot(
         },
         onOpenArtifact = chatViewModel::openArtifact,
         onOpenFileLink = onOpenFileLink,
+        onLoadOlderMessages = chatViewModel::loadOlderMessages,
         onRetryPendingMessage = chatViewModel::retryPendingMessage,
         onEditFailedMessage = chatViewModel::editFailedMessage,
         onDismissPendingMessage = chatViewModel::dismissPendingMessage,
@@ -719,6 +935,9 @@ private fun ChatOverlaysHost(
     activeEngine: com.pocketagy.app.core.model.EngineKind,
     activeProjectId: String?,
     activeProjectName: String,
+    selectedModelId: String?,
+    selectedEffort: com.pocketagy.app.ui.chat.composer.EffortLevel?,
+    defaultPermissionMode: com.pocketagy.app.core.model.PermissionMode,
     showOverviewSheet: Boolean,
     showDiffDialog: Boolean,
     initialDiffFilePath: String?,
@@ -751,7 +970,35 @@ private fun ChatOverlaysHost(
             onOpenModifiedFile = { filePath ->
                 onOpenDiff(filePath)
             },
+            onOpenSubagent = { subagent ->
+                chatViewModel.openSubagent(subagent)
+            },
+            onSummonAkagi = {
+                chatViewModel.summonAkagi(
+                    projectId = activeProjectId,
+                    modelId = selectedModelId,
+                    effort = selectedEffort,
+                    defaultPermissionMode = defaultPermissionMode,
+                )
+            },
+            onSendQueuedNow = chatViewModel::sendQueuedNow,
+            onCancelQueued = chatViewModel::cancelQueuedItem,
+            onRecoverTimer = chatViewModel::recoverTimer,
+            recoveringTimerId = overlayState.recoveringTimerId,
             onDismiss = onDismissOverview,
+        )
+    }
+
+    overlayState.openedSubagent?.let { sub ->
+        SubagentWorkDialog(
+            role = sub.role,
+            typeName = sub.typeName,
+            status = sub.status,
+            detail = sub.detail,
+            isLoading = sub.isLoading,
+            error = sub.error,
+            onRefresh = chatViewModel::refreshOpenedSubagent,
+            onDismiss = chatViewModel::closeSubagent,
         )
     }
 
@@ -776,6 +1023,7 @@ private fun ChatOverlaysHost(
                 isLoadingList = phase5State.isLoadingFiles,
                 listError = phase5State.filesError,
                 openedFile = phase5State.openedFile,
+                openedImage = phase5State.openedImage,
                 isLoadingFile = phase5State.isLoadingFileContent,
                 fileError = phase5State.fileContentError,
                 onNavigateDir = { dirPath ->
@@ -794,15 +1042,40 @@ private fun ChatOverlaysHost(
     }
 
     overlayState.openedArtifact?.let { artifact ->
-        ArtifactReaderDialog(
-            name = artifact.name,
-            mimeType = artifact.mimeType,
-            textContent = artifact.textContent,
-            imageBitmap = artifact.imageBitmap,
-            isLoading = artifact.isLoading,
-            error = artifact.error,
-            onOpenFileLink = onOpenFileLink,
-            onDismiss = chatViewModel::closeArtifact,
+        if (artifact.imageBitmap != null && artifact.textContent == null) {
+            ImageLightboxDialog(
+                title = artifact.name,
+                subtitle = artifact.mimeType,
+                mimeType = artifact.mimeType,
+                bitmap = artifact.imageBitmap,
+                isLoading = artifact.isLoading,
+                error = artifact.error,
+                onDismiss = chatViewModel::closeArtifact,
+            )
+        } else {
+            ArtifactReaderDialog(
+                name = artifact.name,
+                mimeType = artifact.mimeType,
+                textContent = artifact.textContent,
+                imageBitmap = artifact.imageBitmap,
+                isLoading = artifact.isLoading,
+                error = artifact.error,
+                onOpenFileLink = onOpenFileLink,
+                onDismiss = chatViewModel::closeArtifact,
+            )
+        }
+    }
+
+    overlayState.lightboxImage?.let { img ->
+        ImageLightboxDialog(
+            title = img.title,
+            subtitle = img.subtitle,
+            mimeType = img.mimeType,
+            bitmap = img.bitmap,
+            rawBytes = img.rawBytes,
+            isLoading = img.isLoading,
+            error = img.error,
+            onDismiss = chatViewModel::closeLightbox,
         )
     }
 
@@ -810,6 +1083,7 @@ private fun ChatOverlaysHost(
         AcpPermissionSheet(
             request = permissionReq,
             isSubmitting = overlayState.isSubmittingInteractive,
+            queueCount = overlayState.pendingPermissionCount,
             onDecision = chatViewModel::respondToPermission,
         )
     }
@@ -818,6 +1092,7 @@ private fun ChatOverlaysHost(
         AcpElicitationSheet(
             request = elicitReq,
             isSubmitting = overlayState.isSubmittingInteractive,
+            queueCount = overlayState.pendingElicitationCount,
             onSubmit = chatViewModel::respondToElicitation,
         )
     }
@@ -869,6 +1144,7 @@ private fun PairingRoute(
     pairingViewModel: PairingViewModel,
     appViewModel: AppViewModel,
     deviceName: String,
+    savedProfileCount: Int,
     canNavigateBack: Boolean,
     onPaired: () -> Unit,
     onBack: () -> Unit,
@@ -885,13 +1161,16 @@ private fun PairingRoute(
 
     PairingScreen(
         hostUrl = pairingState.hostUrl,
+        profileLabel = pairingState.profileLabel,
         pin = pairingState.pin,
         health = pairingState.health,
         isCheckingHealth = pairingState.isCheckingHealth,
         isPairing = pairingState.isPairing,
         errorMessage = pairingState.errorMessage,
         canNavigateBack = canNavigateBack,
+        savedProfileCount = savedProfileCount,
         onHostUrlChange = pairingViewModel::updateHostUrl,
+        onProfileLabelChange = pairingViewModel::updateProfileLabel,
         onPinChange = pairingViewModel::updatePin,
         onTestConnection = pairingViewModel::testConnection,
         onPairSubmitted = { pairingViewModel.pair(deviceName) },
@@ -905,6 +1184,7 @@ private fun SettingsRoute(
     appViewModel: AppViewModel,
     chatViewModel: ChatViewModel,
     onOpenAppearanceStudio: () -> Unit,
+    onOpenHostSwitcher: () -> Unit,
     onOpenPairing: () -> Unit,
     onUnpaired: () -> Unit,
     onBack: () -> Unit,
@@ -912,6 +1192,7 @@ private fun SettingsRoute(
     val context = LocalContext.current
     val settings by settingsViewModel.settings.collectAsStateWithLifecycle()
     val settingsConnection by settingsViewModel.connection.collectAsStateWithLifecycle()
+    val hostProfiles by settingsViewModel.hostProfiles.collectAsStateWithLifecycle()
     val profileError by settingsViewModel.profileError.collectAsStateWithLifecycle()
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -929,9 +1210,12 @@ private fun SettingsRoute(
         themeMode = settings.themeMode,
         dynamicColor = settings.dynamicColor,
         backgroundMonitorEnabled = settings.backgroundMonitorEnabled,
+        scrollToOpenKeyboard = settings.scrollToOpenKeyboard,
+        defaultPermissionMode = settings.defaultPermissionMode,
         hostUrl = settingsConnection.baseUrl,
-        hostName = settingsConnection.hostName,
+        hostName = settingsConnection.profileLabel ?: settingsConnection.hostName,
         isPaired = settingsConnection.isPaired,
+        hostProfiles = hostProfiles,
         activeProfile = settings.activeProfile,
         lanUrl = settings.lanUrl,
         remoteUrl = settings.remoteUrl,
@@ -946,6 +1230,9 @@ private fun SettingsRoute(
         onThemeModeChange = settingsViewModel::setThemeMode,
         onDynamicColorChange = settingsViewModel::setDynamicColor,
         onOpenAppearanceStudio = onOpenAppearanceStudio,
+        onScrollToOpenKeyboardChange = settingsViewModel::setScrollToOpenKeyboard,
+        onDefaultPermissionModeChange = settingsViewModel::setDefaultPermissionMode,
+        onOpenHostSwitcher = onOpenHostSwitcher,
         onBackgroundMonitorChange = { enabled ->
             if (!enabled) {
                 settingsViewModel.setBackgroundMonitorEnabled(false)
@@ -1043,6 +1330,140 @@ private fun PluginsRoute(
         onRefresh = phase5ViewModel::loadPluginsAndRuns,
         onBack = onBack,
     )
+}
+
+@Composable
+private fun AkagiTimersRoute(
+    akagiTimersViewModel: AkagiTimersViewModel,
+    onOpenRoom: (String) -> Unit,
+    onBack: () -> Unit,
+) {
+    val state by akagiTimersViewModel.uiState.collectAsStateWithLifecycle()
+    AkagiTimersScreen(
+        state = state,
+        onRefresh = akagiTimersViewModel::refresh,
+        onRecoverTimer = akagiTimersViewModel::recoverTimer,
+        onOpenRoom = onOpenRoom,
+        onMessageShown = akagiTimersViewModel::clearMessage,
+        onBack = onBack,
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun QuoteSnippetSheet(
+    sourceText: String,
+    onConfirmQuote: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val paragraphs = remember(sourceText) {
+        sourceText
+            .split(Regex("\\n{2,}"))
+            .map { it.trim() }
+            .filter { it.isNotEmpty() }
+            .take(8)
+    }
+    var snippetDraft by remember(sourceText) {
+        mutableStateOf(paragraphs.firstOrNull()?.take(400) ?: sourceText.trim().take(400))
+    }
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        containerColor = MaterialTheme.colorScheme.surface,
+        contentColor = MaterialTheme.colorScheme.onSurface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .navigationBarsPadding()
+                .padding(horizontal = 20.dp, vertical = 10.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.FormatQuote,
+                    contentDescription = null,
+                    tint = StatusBackgroundTask,
+                    modifier = Modifier.size(20.dp),
+                )
+                Text(
+                    text = "Quote Excerpt",
+                    style = MaterialTheme.typography.titleMedium,
+                )
+            }
+
+            if (paragraphs.size > 1) {
+                Text(
+                    text = "Tap a section to quote, or edit below:",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    paragraphs.forEach { para ->
+                        val selected = snippetDraft.trim() == para
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) {
+                                StatusBackgroundTask.copy(alpha = 0.16f)
+                            } else {
+                                MaterialTheme.colorScheme.surfaceVariant
+                            },
+                            border = BorderStroke(
+                                width = 1.dp,
+                                color = if (selected) {
+                                    StatusBackgroundTask.copy(alpha = 0.55f)
+                                } else {
+                                    MaterialTheme.colorScheme.outline.copy(alpha = 0.7f)
+                                },
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { snippetDraft = para },
+                        ) {
+                            Text(
+                                text = para.replace('\n', ' '),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 2,
+                                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            OutlinedTextField(
+                value = snippetDraft,
+                onValueChange = { snippetDraft = it },
+                label = { Text("Quoted text") },
+                minLines = 2,
+                maxLines = 6,
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+            )
+
+            Button(
+                onClick = { onConfirmQuote(snippetDraft.trim()) },
+                enabled = snippetDraft.trim().isNotEmpty(),
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp),
+            ) {
+                Text("Add Quote to Composer")
+            }
+
+            Spacer(modifier = Modifier.height(6.dp))
+        }
+    }
 }
 
 @Composable

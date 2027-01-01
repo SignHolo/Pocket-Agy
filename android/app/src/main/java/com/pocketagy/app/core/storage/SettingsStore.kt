@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.floatPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.pocketagy.app.core.model.ConnectionConfig
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.ui.theme.AccentPreset
 import com.pocketagy.app.ui.theme.AppFontFamily
@@ -45,6 +46,8 @@ data class AppSettings(
     val selectedModelId: String? = null,
     val effort: String? = null,
     val backgroundMonitorEnabled: Boolean = false,
+    val scrollToOpenKeyboard: Boolean = false,
+    val defaultPermissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
     val lanUrl: String = ConnectionConfig.DEFAULT_BRIDGE_URL,
     val remoteUrl: String = "",
     val activeProfile: ConnectionProfile = ConnectionProfile.LAN,
@@ -111,6 +114,8 @@ class SettingsStore(private val context: Context) {
             selectedModelId = prefs[KEY_SELECTED_MODEL_ID],
             effort = prefs[KEY_EFFORT],
             backgroundMonitorEnabled = prefs[KEY_BACKGROUND_MONITOR] ?: false,
+            scrollToOpenKeyboard = prefs[KEY_SCROLL_TO_OPEN_KEYBOARD] ?: false,
+            defaultPermissionMode = PermissionMode.fromWireValue(prefs[KEY_DEFAULT_PERMISSION_MODE]),
             lanUrl = prefs[KEY_LAN_URL]?.takeIf { it.isNotBlank() } ?: ConnectionConfig.DEFAULT_BRIDGE_URL,
             remoteUrl = prefs[KEY_REMOTE_URL] ?: "",
             activeProfile = activeProfile,
@@ -201,6 +206,18 @@ class SettingsStore(private val context: Context) {
         }
     }
 
+    suspend fun setScrollToOpenKeyboard(enabled: Boolean) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_SCROLL_TO_OPEN_KEYBOARD] = enabled
+        }
+    }
+
+    suspend fun setDefaultPermissionMode(mode: PermissionMode) {
+        context.settingsDataStore.edit { prefs ->
+            prefs[KEY_DEFAULT_PERMISSION_MODE] = mode.wireValue
+        }
+    }
+
     suspend fun setLanUrl(url: String) {
         context.settingsDataStore.edit { prefs ->
             val cleaned = url.trim().trimEnd('/')
@@ -245,6 +262,8 @@ class SettingsStore(private val context: Context) {
         val KEY_SELECTED_MODEL_ID = stringPreferencesKey("selected_model_id")
         val KEY_EFFORT = stringPreferencesKey("effort")
         val KEY_BACKGROUND_MONITOR = booleanPreferencesKey("background_monitor_enabled")
+        val KEY_SCROLL_TO_OPEN_KEYBOARD = booleanPreferencesKey("scroll_to_open_keyboard")
+        val KEY_DEFAULT_PERMISSION_MODE = stringPreferencesKey("default_permission_mode")
         val KEY_LAN_URL = stringPreferencesKey("lan_url")
         val KEY_REMOTE_URL = stringPreferencesKey("remote_url")
         val KEY_ACTIVE_PROFILE = stringPreferencesKey("active_profile")

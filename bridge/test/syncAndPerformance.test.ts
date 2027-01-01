@@ -9,12 +9,16 @@ import type { AcpTransport } from "../src/engines/acp/acpClient.js";
 import { AcpEngine } from "../src/engines/acp/index.js";
 import { ConversationCache } from "../src/engines/liveAgy2/conversationCache.js";
 import { ConversationServiceClient } from "../src/engines/liveAgy2/conversationClient.js";
+import { LiveAgy2Engine } from "../src/engines/liveAgy2/index.js";
 import {
+  TranscriptStore,
   TranscriptWatcher,
   type TranscriptStep,
 } from "../src/engines/liveAgy2/transcriptReader.js";
 import { createServer } from "../src/server.js";
 import { AgyCliService } from "../src/services/agyCliService.js";
+import { MessageQueueService } from "../src/services/messageQueueService.js";
+import { getProjectDiffSummary } from "../src/services/workspaceService.js";
 
 async function waitFor(
   predicate: () => boolean,
@@ -609,5 +613,303 @@ describe("Bridge sync, caching & performance regressions", () => {
     } finally {
       await app.close();
     }
+  });
+
+  it("retains StreamHub ring buffer across brief disconnects, emits resyncRequired on stale seq, keeps TranscriptStore hot, and flushes live_agy2 queue with 0 subscribers", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-agy-grace-"));
+    tempDirs.push(tmpDir);
+
+    const convId = "conv-grace-1";
+    const logsDir = path.join(tmpDir, "brain", convId, ".system_generated", "logs");
+    const transcriptFile = path.join(logsDir, "transcript.jsonl");
+    await fs.mkdir(logsDir, { recursive: true });
+    await fs.writeFile(
+      transcriptFile,
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:00Z",
+        content: "<USER_REQUEST>Initial message</USER_REQUEST>",
+      }) + "\n",
+      "utf8",
+    );
+
+    let currentRunState = "RUN_STATE_RUNNING";
+    const dispatchedLiveMessages: string[] = [];
+    const baseConfig = loadConfig({
+      POCKET_AGY_LOG_LEVEL: "silent",
+      ANTIGRAVITY_EXECUTABLE_DATA_DIR: path.join(tmpDir, "data"),
+      ANTIGRAVITY_LS_ADDRESS: "127.0.0.1:59991",
+      ANTIGRAVITY_CSRF_TOKEN: "csrf-grace",
+    });
+    const config = {
+      ...baseConfig,
+      hostMode: "sidecar" as const,
+      antigravityBrainDir: path.join(tmpDir, "brain"),
+      projectsDir: path.join(tmpDir, "projects"),
+    };
+
+    const liveEngine = new LiveAgy2Engine(config, {
+      fetchImpl: async () =>
+        new Response(
+          JSON.stringify({
+            id: convId,
+            annotations: { title: "Grace Test" },
+            state: {
+              runState: currentRunState,
+              updateTime: new Date().toISOString(),
+            },
+          }),
+          { status: 200 },
+        ),
+      execFileImpl: async (_file, args) => {
+        dispatchedLiveMessages.push(args[args.length - 1] ?? "");
+        return { stdout: "ok", stderr: "" };
+      },
+      agentApiOptions: { platform: "linux" },
+    });
+
+    const { app, pairing, streamHub } = await createServer(config, {
+      liveEngine,
+      pollIntervalMs: 30,
+    });
+
+    try {
+      await app.ready();
+      const healthRes = await app.inject({ method: "GET", url: "/health" });
+      expect(healthRes.statusCode).toBe(200);
+      expect(typeof healthRes.json().serverTime).toBe("string");
+      expect(typeof healthRes.json().serverEpochMs).toBe("number");
+
+      const challenge = pairing.getOrCreateChallenge();
+      const pairRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/pair/exchange",
+        payload: { pin: challenge.pin, deviceName: "Phone", platform: "android" },
+      });
+      const { accessToken } = pairRes.json() as { accessToken: string };
+      const auth = { authorization: `Bearer ${accessToken}` };
+
+      // 1. Connect WS #1, subscribe, and record seq
+      const frames1: Array<Record<string, unknown>> = [];
+      const ws1 = await app.injectWS(
+        "/ws",
+        { headers: auth },
+        {
+          onInit: (s) => {
+            s.on("message", (d) =>
+              frames1.push(JSON.parse(d.toString()) as Record<string, unknown>),
+            );
+          },
+        },
+      );
+      await waitFor(() => frames1.some((f) => f.type === "hello"));
+      ws1.send(JSON.stringify({ type: "subscribe", conversationId: convId, lastStepIndex: -1 }));
+      await waitFor(() => frames1.some((f) => f.type === "subscribe.ack"));
+      const ack1 = frames1.find((f) => f.type === "subscribe.ack") as { latestSeq: number };
+      const seqBeforeDisconnect = ack1.latestSeq;
+
+      // Queue a follow-up while RUNNING
+      const queueRes = await app.inject({
+        method: "POST",
+        url: `/api/v1/conversations/${convId}/messages`,
+        headers: auth,
+        payload: { content: "Queued while phone sleeps", deliveryMode: "queue" },
+      });
+      expect(queueRes.statusCode).toBe(202);
+      await waitFor(() => frames1.some((f) => f.type === "conversation.queue_updated"));
+
+      // 2. Disconnect WS #1 completely (0 subscribers!)
+      ws1.close();
+      await new Promise((r) => setTimeout(r, 40));
+
+      // Append step 1 while 0 clients are connected AND transition conversation to IDLE
+      await fs.appendFile(
+        transcriptFile,
+        JSON.stringify({
+          step_index: 1,
+          source: "MODEL",
+          type: "PLANNER_RESPONSE",
+          status: "DONE",
+          created_at: "2026-12-10T01:00:05Z",
+          content: "Arrived during disconnect",
+        }) + "\n",
+        "utf8",
+      );
+      currentRunState = "RUN_STATE_IDLE";
+
+      // Queued live_agy2 message MUST auto-dispatch even with 0 subscribers!
+      await waitFor(() => dispatchedLiveMessages.some((m) => m.includes("Queued while phone sleeps")));
+
+      // TranscriptStore retained incremental entry across live onStep (not wiped!)
+      const snapAfter = await streamHub
+        .getTranscriptStore()
+        .readSnapshot(config.antigravityBrainDir, convId);
+      expect(snapAfter.steps.map((s) => s.stepIndex)).toEqual([0, 1]);
+
+      // 3. Reconnect WS #2 with seqBeforeDisconnect -> hits warm ringBuffer (resyncRequired: false!)
+      const frames2: Array<Record<string, unknown>> = [];
+      const ws2 = await app.injectWS(
+        "/ws",
+        { headers: auth },
+        {
+          onInit: (s) => {
+            s.on("message", (d) =>
+              frames2.push(JSON.parse(d.toString()) as Record<string, unknown>),
+            );
+          },
+        },
+      );
+      await waitFor(() => frames2.some((f) => f.type === "hello"));
+      ws2.send(
+        JSON.stringify({
+          type: "subscribe",
+          conversationId: convId,
+          lastSeq: seqBeforeDisconnect,
+          lastStepIndex: 0,
+        }),
+      );
+      await waitFor(() => frames2.some((f) => f.type === "subscribe.ack"));
+      const ack2 = frames2.find((f) => f.type === "subscribe.ack") as {
+        resyncRequired: boolean;
+        replayedCount: number;
+      };
+      expect(ack2.resyncRequired).toBe(false);
+      expect(ack2.replayedCount).toBeGreaterThan(0);
+      expect(
+        frames2.some(
+          (f) =>
+            f.type === "transcript.step" &&
+            (f.step as { stepIndex?: number }).stepIndex === 1,
+        ),
+      ).toBe(true);
+
+      // 4. Subscribing to a fresh conversation with stale lastSeq > 0 emits resyncRequired: true
+      const frames3: Array<Record<string, unknown>> = [];
+      const ws3 = await app.injectWS(
+        "/ws",
+        { headers: auth },
+        {
+          onInit: (s) => {
+            s.on("message", (d) =>
+              frames3.push(JSON.parse(d.toString()) as Record<string, unknown>),
+            );
+          },
+        },
+      );
+      await waitFor(() => frames3.some((f) => f.type === "hello"));
+      ws3.send(
+        JSON.stringify({
+          type: "subscribe",
+          conversationId: "conv-after-restart",
+          lastSeq: 99,
+          lastStepIndex: 3,
+        }),
+      );
+      await waitFor(() => frames3.some((f) => f.type === "subscribe.ack"));
+      expect(frames3.find((f) => f.type === "subscribe.ack")?.resyncRequired).toBe(true);
+
+      ws2.close();
+      ws3.close();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("persists MessageQueueService across restart, parses git --numstat in getProjectDiffSummary, and detects same-size transcript rewrites", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-agy-persist-q-"));
+    tempDirs.push(tmpDir);
+
+    const queueFile = path.join(tmpDir, "message-queue.json");
+    let nowMs = 1_700_000_000_000;
+
+    // 1. Enqueue queued + delayed messages and flush to disk
+    const q1 = new MessageQueueService({
+      storageFilePath: queueFile,
+      now: () => nowMs,
+    });
+    q1.enqueue({
+      conversationId: "c-q1",
+      content: "Queued across restart",
+      deliveryMode: "queue",
+    });
+    q1.enqueue({
+      conversationId: "c-q1",
+      content: "Delayed overdue across restart",
+      deliveryMode: "delayed",
+      delaySeconds: 10,
+    });
+    await q1.flush();
+    q1.close();
+
+    // Advance time past delayed sendAt and reload in a fresh MessageQueueService
+    nowMs += 30_000;
+    const dispatched: string[] = [];
+    const q2 = new MessageQueueService({
+      storageFilePath: queueFile,
+      now: () => nowMs,
+    });
+    q2.setDispatcher(async (payload) => {
+      dispatched.push(payload.content);
+    });
+    await q2.load();
+    await waitFor(() => dispatched.includes("Delayed overdue across restart"));
+    expect(q2.list("c-q1").map((i) => i.content)).toEqual(["Queued across restart"]);
+    q2.close();
+
+    // 2. getProjectDiffSummary parses `--numstat` without full unified diff
+    const summary = await getProjectDiffSummary("p1", tmpDir, async (args) => {
+      if (args[0] === "rev-parse") return "main\n";
+      if (args[0] === "status") return " M src/a.ts\n A src/b.ts\n";
+      if (args[0] === "diff" && args[1] === "--numstat") {
+        return "12\t3\tsrc/a.ts\n45\t0\tsrc/b.ts\n";
+      }
+      return "";
+    });
+    expect(summary).toMatchObject({
+      branch: "main",
+      totalFiles: 2,
+      additions: 57,
+      deletions: 3,
+    });
+
+    // 3. TranscriptStore detects same-size rewrite via mtimeMs change
+    const store = new TranscriptStore();
+    const logsDir = path.join(tmpDir, "brain", "conv-rw", ".system_generated", "logs");
+    const filePath = path.join(logsDir, "transcript.jsonl");
+    await fs.mkdir(logsDir, { recursive: true });
+    await fs.writeFile(
+      filePath,
+      JSON.stringify({
+        step_index: 0,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:00Z",
+        content: "AAAA",
+      }) + "\n",
+      "utf8",
+    );
+    const snap1 = await store.readSnapshot(path.join(tmpDir, "brain"), "conv-rw");
+    expect(snap1.steps[0]?.content).toBe("AAAA");
+
+    // Overwrite with identical byte length and bumped mtime
+    const sameSizeLine =
+      JSON.stringify({
+        step_index: 0,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-10T01:00:00Z",
+        content: "BBBB",
+      }) + "\n";
+    await fs.writeFile(filePath, sameSizeLine, "utf8");
+    const bumped = new Date(Date.now() + 5_000);
+    await fs.utimes(filePath, bumped, bumped);
+
+    const snap2 = await store.readSnapshot(path.join(tmpDir, "brain"), "conv-rw");
+    expect(snap2.steps[0]?.content).toBe("BBBB");
   });
 });

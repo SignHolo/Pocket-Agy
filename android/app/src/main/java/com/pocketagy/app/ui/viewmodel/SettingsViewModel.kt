@@ -6,6 +6,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.pocketagy.app.core.media.WallpaperStorage
 import com.pocketagy.app.core.model.ConnectionConfig
+import com.pocketagy.app.core.model.HostProfile
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.core.network.validateRemoteHttpsUrl
 import com.pocketagy.app.core.storage.AppSettings
@@ -69,6 +71,13 @@ class SettingsViewModel @Inject constructor(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
             initialValue = ConnectionConfig(),
+        )
+
+    val hostProfiles: StateFlow<List<HostProfile>> = repository.hostProfiles
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = emptyList(),
         )
 
     fun setThemeMode(mode: ThemeMode) {
@@ -152,29 +161,73 @@ class SettingsViewModel @Inject constructor(
         }
     }
 
+    fun setScrollToOpenKeyboard(enabled: Boolean) {
+        viewModelScope.launch {
+            settingsStore.setScrollToOpenKeyboard(enabled)
+        }
+    }
+
+    fun setDefaultPermissionMode(mode: PermissionMode) {
+        viewModelScope.launch {
+            settingsStore.setDefaultPermissionMode(mode)
+        }
+    }
+
+    fun switchHostProfile(profileId: String) {
+        viewModelScope.launch {
+            repository.switchHostProfile(profileId)
+        }
+    }
+
+    fun renameHostProfile(profileId: String, label: String) {
+        viewModelScope.launch {
+            repository.renameHostProfile(profileId, label)
+        }
+    }
+
+    fun removeHostProfile(profileId: String) {
+        viewModelScope.launch {
+            repository.removeHostProfile(profileId)
+        }
+    }
+
     fun selectConnectionProfile(
         profile: ConnectionProfile,
         onSwitched: () -> Unit = {},
     ) {
         viewModelScope.launch {
             val current = settingsStore.settings.first()
+            val activeHost = hostProfiles.value.firstOrNull { it.id == connection.value.activeProfileId }
             when (profile) {
                 ConnectionProfile.LAN -> {
                     _profileError.value = null
                     settingsStore.setActiveProfile(ConnectionProfile.LAN)
-                    val targetUrl = current.lanUrl.ifBlank { ConnectionConfig.DEFAULT_BRIDGE_URL }
-                    repository.switchBaseUrl(targetUrl)
+                    if (activeHost != null) {
+                        repository.updateProfileEndpoints(activeHost.id, useRemoteEndpoint = false)
+                    } else {
+                        val targetUrl = current.lanUrl.ifBlank { ConnectionConfig.DEFAULT_BRIDGE_URL }
+                        repository.switchBaseUrl(targetUrl)
+                    }
                     onSwitched()
                 }
 
                 ConnectionProfile.REMOTE -> {
-                    val validated = validateRemoteHttpsUrl(current.remoteUrl)
+                    val candidateRemote = activeHost?.remoteUrl?.takeIf { it.isNotBlank() } ?: current.remoteUrl
+                    val validated = validateRemoteHttpsUrl(candidateRemote)
                     validated.fold(
                         onSuccess = { normalized ->
                             _profileError.value = null
                             settingsStore.setRemoteUrl(normalized)
                             settingsStore.setActiveProfile(ConnectionProfile.REMOTE)
-                            repository.switchBaseUrl(normalized)
+                            if (activeHost != null) {
+                                repository.updateProfileEndpoints(
+                                    profileId = activeHost.id,
+                                    remoteUrl = normalized,
+                                    useRemoteEndpoint = true,
+                                )
+                            } else {
+                                repository.switchBaseUrl(normalized)
+                            }
                             onSwitched()
                         },
                         onFailure = { err ->
@@ -193,7 +246,13 @@ class SettingsViewModel @Inject constructor(
                 onSuccess = { normalized ->
                     _profileError.value = null
                     settingsStore.setRemoteUrl(normalized)
-                    if (settingsStore.settings.first().activeProfile == ConnectionProfile.REMOTE) {
+                    val activeHost = hostProfiles.value.firstOrNull { it.id == connection.value.activeProfileId }
+                    if (activeHost != null) {
+                        repository.updateProfileEndpoints(
+                            profileId = activeHost.id,
+                            remoteUrl = normalized,
+                        )
+                    } else if (settingsStore.settings.first().activeProfile == ConnectionProfile.REMOTE) {
                         repository.switchBaseUrl(normalized)
                     }
                 },

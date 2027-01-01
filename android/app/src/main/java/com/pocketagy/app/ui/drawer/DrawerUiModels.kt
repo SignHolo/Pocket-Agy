@@ -1,9 +1,11 @@
 package com.pocketagy.app.ui.drawer
 
 import androidx.compose.runtime.Immutable
+import com.pocketagy.app.core.model.ActivityPhase
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.ProjectItem
+import com.pocketagy.app.core.model.QuotaGroup
 import com.pocketagy.app.core.model.RunState
 import java.time.Instant
 
@@ -13,13 +15,25 @@ data class DrawerConversationItem(
     val title: String,
     val engine: EngineKind = EngineKind.LIVE_AGY2,
     val isRunning: Boolean = false,
+    val activityPhase: ActivityPhase = ActivityPhase.IDLE,
+    val activeBackgroundTaskCount: Int = 0,
+    val activeSubagentCount: Int = 0,
+    val awaitingDesktopInput: Boolean = false,
+    val isHeartbeatRoom: Boolean = false,
     val pinned: Boolean = false,
     val starred: Boolean = false,
     val updatedAt: String? = null,
     val updatedAtMs: Long = 0L,
     val projectId: String? = null,
     val projectName: String? = null,
-)
+) {
+    val hasActiveWork: Boolean
+        get() = isRunning ||
+            activityPhase == ActivityPhase.BACKGROUND_ONLY ||
+            activeBackgroundTaskCount > 0 ||
+            activeSubagentCount > 0 ||
+            awaitingDesktopInput
+}
 
 @Immutable
 data class DrawerProjectGroup(
@@ -29,6 +43,8 @@ data class DrawerProjectGroup(
     val pinned: Boolean = false,
     val starred: Boolean = false,
     val runningCount: Int = 0,
+    val backgroundActiveCount: Int = 0,
+    val attentionCount: Int = 0,
     val latestActivityIso: String? = null,
     val latestActivityMs: Long = 0L,
     val isVirtual: Boolean = false,
@@ -38,7 +54,13 @@ data class DrawerProjectGroup(
 data class QuotaUi(
     val fiveHourRemaining: Float? = null,
     val weeklyRemaining: Float? = null,
-)
+    val fiveHourResetTime: String? = null,
+    val weeklyResetTime: String? = null,
+    val groups: List<QuotaGroup> = emptyList(),
+) {
+    val isFiveHourCooldown: Boolean
+        get() = fiveHourRemaining != null && fiveHourRemaining <= 0.001f
+}
 
 enum class ConversationAction {
     PIN,
@@ -66,17 +88,6 @@ enum class DrawerViewTab(val label: String) {
 
 /**
  * Pure, deterministic recency + pin/star sorting engine for the sidebar and project selectors.
- *
- * Project order:
- * 1. Pinned projects (sorted by most recent conversation activity DESC, starred DESC, name ASC)
- * 2. Starred projects (sorted by most recent conversation activity DESC, name ASC)
- * 3. Active projects with ≥1 conversation (sorted by most recent conversation activity DESC, name ASC)
- * 4. Idle/empty projects with 0 conversations (sorted by name ASC)
- * 5. Virtual "Unassigned" group at bottom when non-empty
- *
- * Session order inside each project:
- * 1. Pinned sessions first
- * 2. Most recently updated (updatedAtMs DESC, updatedAtIso DESC)
  */
 object DrawerOrdering {
     const val UNASSIGNED_PROJECT_ID = "__unassigned__"
@@ -93,8 +104,14 @@ object DrawerOrdering {
     }
 
     private val recentFeedComparator = Comparator<DrawerConversationItem> { a, b ->
+        if (a.awaitingDesktopInput != b.awaitingDesktopInput) {
+            return@Comparator if (a.awaitingDesktopInput) -1 else 1
+        }
         if (a.isRunning != b.isRunning) {
             return@Comparator if (a.isRunning) -1 else 1
+        }
+        if (a.hasActiveWork != b.hasActiveWork) {
+            return@Comparator if (a.hasActiveWork) -1 else 1
         }
         val msCompare = b.updatedAtMs.compareTo(a.updatedAtMs)
         if (msCompare != 0) {
@@ -133,6 +150,7 @@ object DrawerOrdering {
     fun buildSortedProjectGroups(
         projects: List<ProjectItem>,
         conversations: List<ConversationSummary>,
+        heartbeatRoomId: String? = null,
     ): List<DrawerProjectGroup> {
         val projectById = projects.associateBy { it.id }
         val grouped = conversations.groupBy { summary ->
@@ -143,7 +161,7 @@ object DrawerOrdering {
         val realGroups = projects.map { project ->
             val items = grouped[project.id]
                 .orEmpty()
-                .map { it.toDrawerItem(projectName = project.name) }
+                .map { it.toDrawerItem(projectName = project.name, heartbeatRoomId = heartbeatRoomId) }
                 .sortedWith(conversationComparator)
             val latest = items.maxByOrNull { it.updatedAtMs }
             DrawerProjectGroup(
@@ -153,6 +171,12 @@ object DrawerOrdering {
                 pinned = project.pinned,
                 starred = project.starred,
                 runningCount = items.count { it.isRunning },
+                backgroundActiveCount = items.count {
+                    !it.isRunning && (it.activityPhase == ActivityPhase.BACKGROUND_ONLY ||
+                        it.activeBackgroundTaskCount > 0 ||
+                        it.activeSubagentCount > 0)
+                },
+                attentionCount = items.count { it.awaitingDesktopInput },
                 latestActivityIso = latest?.updatedAt,
                 latestActivityMs = latest?.updatedAtMs ?: 0L,
                 isVirtual = false,
@@ -161,7 +185,7 @@ object DrawerOrdering {
 
         val unassignedItems = grouped[UNASSIGNED_PROJECT_ID]
             .orEmpty()
-            .map { it.toDrawerItem(projectName = "Unassigned") }
+            .map { it.toDrawerItem(projectName = "Unassigned", heartbeatRoomId = heartbeatRoomId) }
             .sortedWith(conversationComparator)
 
         return if (unassignedItems.isEmpty()) {
@@ -175,6 +199,12 @@ object DrawerOrdering {
                 pinned = false,
                 starred = false,
                 runningCount = unassignedItems.count { it.isRunning },
+                backgroundActiveCount = unassignedItems.count {
+                    !it.isRunning && (it.activityPhase == ActivityPhase.BACKGROUND_ONLY ||
+                        it.activeBackgroundTaskCount > 0 ||
+                        it.activeSubagentCount > 0)
+                },
+                attentionCount = unassignedItems.count { it.awaitingDesktopInput },
                 latestActivityIso = latest?.updatedAt,
                 latestActivityMs = latest?.updatedAtMs ?: 0L,
                 isVirtual = true,
@@ -201,12 +231,31 @@ object DrawerOrdering {
             .flatMap { it.conversations }
             .sortedWith(recentFeedComparator)
 
-    private fun ConversationSummary.toDrawerItem(projectName: String?): DrawerConversationItem =
-        DrawerConversationItem(
+    fun buildActiveFeed(groups: List<DrawerProjectGroup>): List<DrawerConversationItem> =
+        groups
+            .flatMap { it.conversations }
+            .filter { it.hasActiveWork }
+            .sortedWith(recentFeedComparator)
+
+    private fun ConversationSummary.toDrawerItem(
+        projectName: String?,
+        heartbeatRoomId: String?,
+    ): DrawerConversationItem {
+        val effectivePhase = activityPhase ?: when {
+            runState == RunState.RUNNING -> ActivityPhase.FOREGROUND_BUSY
+            activeBackgroundTaskCount > 0 -> ActivityPhase.BACKGROUND_ONLY
+            else -> ActivityPhase.IDLE
+        }
+        return DrawerConversationItem(
             id = id,
             title = title.ifBlank { "Untitled conversation" },
             engine = engine,
             isRunning = runState == RunState.RUNNING,
+            activityPhase = effectivePhase,
+            activeBackgroundTaskCount = activeBackgroundTaskCount,
+            activeSubagentCount = activeSubagentCount,
+            awaitingDesktopInput = awaitingDesktopInput,
+            isHeartbeatRoom = !heartbeatRoomId.isNullOrBlank() && heartbeatRoomId == id,
             pinned = pinned,
             starred = starred,
             updatedAt = updatedAt,
@@ -214,4 +263,5 @@ object DrawerOrdering {
             projectId = projectId,
             projectName = projectName,
         )
+    }
 }

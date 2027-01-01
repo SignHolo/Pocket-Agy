@@ -23,6 +23,7 @@ sealed class ServerFrame {
 
     data class Pong(
         val ts: Long,
+        val serverTs: Long? = null,
     ) : ServerFrame()
 
     data class SubscribeAckFrame(
@@ -47,17 +48,54 @@ sealed class ServerFrame {
         val step: TranscriptStep,
     ) : ServerFrame()
 
+    data class TranscriptResetFrame(
+        val seq: Long,
+        val conversationId: String,
+        val steps: List<TranscriptStep>,
+        val latestStepIndex: Int,
+    ) : ServerFrame()
+
     data class ConversationStateFrame(
         val seq: Long,
         val conversationId: String,
         val runState: RunState,
+        val activityPhase: ActivityPhase? = null,
+        val activeBackgroundTaskCount: Int = 0,
+        val permissionMode: PermissionMode? = null,
+        val contextUsage: ContextUsage? = null,
         val title: String? = null,
         val awaitingDesktopInput: Boolean = false,
         val updatedAt: String,
     ) : ServerFrame()
 
+    data class ConversationQueueUpdatedFrame(
+        val seq: Long,
+        val conversationId: String,
+        val items: List<QueuedMessageItem>,
+    ) : ServerFrame()
+
     data class QuotaUpdated(
         val quota: QuotaSnapshot,
+    ) : ServerFrame()
+
+    data class AkagiPulseOpsFrame(
+        val ops: List<AkagiPulseOp>,
+    ) : ServerFrame()
+
+    data class AkagiTimersRefreshRequestedFrame(
+        val requestId: String,
+    ) : ServerFrame()
+
+    data class AkagiRoomsUpdatedFrame(
+        val snapshot: AkagiRoomsSnapshot,
+    ) : ServerFrame()
+
+    data class AkagiTimerInterruptedFrame(
+        val timerId: String,
+        val deliveryKey: String,
+        val reason: String,
+        val resetAt: String? = null,
+        val message: String? = null,
     ) : ServerFrame()
 
     data class AcpDeltaFrame(
@@ -127,6 +165,7 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
 
             "pong" -> ServerFrame.Pong(
                 ts = obj.longOrNull("ts") ?: 0L,
+                serverTs = obj.longOrNull("serverTs"),
             )
 
             "subscribe.ack" -> {
@@ -171,18 +210,59 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
                 )
             }
 
+            "transcript.reset" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val steps = obj["steps"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(TranscriptStep.serializer()), el)
+                }.orEmpty()
+                val latestStepIndex = obj.intOrNull("latestStepIndex") ?: -1
+                ServerFrame.TranscriptResetFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    steps = steps,
+                    latestStepIndex = latestStepIndex,
+                )
+            }
+
             "conversation.state" -> {
                 val seq = obj.longOrNull("seq") ?: return null
                 val conversationId = obj.stringOrNull("conversationId") ?: return null
                 val runStateElement = obj["runState"] ?: return null
                 val runState = json.decodeFromJsonElement(RunState.serializer(), runStateElement)
+                val activityPhase = obj["activityPhase"]?.takeUnless { it is JsonNull }?.let { el ->
+                    runCatching { json.decodeFromJsonElement(ActivityPhase.serializer(), el) }.getOrNull()
+                }
+                val permissionMode = obj["permissionMode"]?.takeUnless { it is JsonNull }?.let { el ->
+                    runCatching { json.decodeFromJsonElement(PermissionMode.serializer(), el) }.getOrNull()
+                }
+                val contextUsage = obj["contextUsage"]?.takeUnless { it is JsonNull }?.let { el ->
+                    runCatching { json.decodeFromJsonElement(ContextUsage.serializer(), el) }.getOrNull()
+                }
                 ServerFrame.ConversationStateFrame(
                     seq = seq,
                     conversationId = conversationId,
                     runState = runState,
+                    activityPhase = activityPhase,
+                    activeBackgroundTaskCount = obj.intOrNull("activeBackgroundTaskCount") ?: 0,
+                    permissionMode = permissionMode,
+                    contextUsage = contextUsage,
                     title = obj.stringOrNull("title"),
                     awaitingDesktopInput = obj.booleanOrNull("awaitingDesktopInput") ?: false,
                     updatedAt = obj.stringOrNull("updatedAt") ?: "",
+                )
+            }
+
+            "conversation.queue_updated" -> {
+                val seq = obj.longOrNull("seq") ?: return null
+                val conversationId = obj.stringOrNull("conversationId") ?: return null
+                val items = obj["items"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(QueuedMessageItem.serializer()), el)
+                }.orEmpty()
+                ServerFrame.ConversationQueueUpdatedFrame(
+                    seq = seq,
+                    conversationId = conversationId,
+                    items = items,
                 )
             }
 
@@ -190,6 +270,37 @@ fun decodeServerFrame(json: Json, text: String): ServerFrame? {
                 val quotaElement = obj["quota"] ?: return null
                 val quota = json.decodeFromJsonElement(QuotaSnapshot.serializer(), quotaElement)
                 ServerFrame.QuotaUpdated(quota = quota)
+            }
+
+            "akagi.pulse_ops" -> {
+                val ops = obj["ops"]?.let { el ->
+                    json.decodeFromJsonElement(ListSerializer(AkagiPulseOp.serializer()), el)
+                }.orEmpty()
+                ServerFrame.AkagiPulseOpsFrame(ops = ops)
+            }
+
+            "akagi.timers_refresh_requested" -> {
+                val requestId = obj.stringOrNull("requestId") ?: return null
+                ServerFrame.AkagiTimersRefreshRequestedFrame(requestId = requestId)
+            }
+
+            "akagi.rooms_updated" -> {
+                val snapshotEl = obj["snapshot"] ?: return null
+                val snapshot = json.decodeFromJsonElement(AkagiRoomsSnapshot.serializer(), snapshotEl)
+                ServerFrame.AkagiRoomsUpdatedFrame(snapshot = snapshot)
+            }
+
+            "akagi.timer_interrupted" -> {
+                val timerId = obj.stringOrNull("timerId") ?: return null
+                val deliveryKey = obj.stringOrNull("deliveryKey") ?: return null
+                val reason = obj.stringOrNull("reason") ?: "quota_5h_cooldown"
+                ServerFrame.AkagiTimerInterruptedFrame(
+                    timerId = timerId,
+                    deliveryKey = deliveryKey,
+                    reason = reason,
+                    resetAt = obj.stringOrNull("resetAt"),
+                    message = obj.stringOrNull("message"),
+                )
             }
 
             "acp.delta" -> {

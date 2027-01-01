@@ -3,6 +3,10 @@ package com.pocketagy.app.data
 import android.content.Context
 import android.net.Uri
 import android.util.LruCache
+import com.pocketagy.app.core.model.ActivityPhase
+import com.pocketagy.app.core.model.AkagiRoomsSnapshot
+import com.pocketagy.app.core.model.AkagiSummonRequest
+import com.pocketagy.app.core.model.AkagiSummonResponse
 import com.pocketagy.app.core.model.AutomationItem
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.model.ConversationOverview
@@ -13,19 +17,25 @@ import com.pocketagy.app.core.model.ElicitationAnswerRequest
 import com.pocketagy.app.core.model.EngineCapabilities
 import com.pocketagy.app.core.model.EngineKind
 import com.pocketagy.app.core.model.HealthResponse
+import com.pocketagy.app.core.model.HostProfile
 import com.pocketagy.app.core.model.HostStatus
 import com.pocketagy.app.core.model.ModelOption
 import com.pocketagy.app.core.model.PairExchangeResponse
 import com.pocketagy.app.core.model.PairedDevice
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.model.PluginItem
 import com.pocketagy.app.core.model.ProjectDiffResponse
 import com.pocketagy.app.core.model.ProjectItem
+import com.pocketagy.app.core.model.QueuedMessageItem
 import com.pocketagy.app.core.model.QuotaSnapshot
+import com.pocketagy.app.core.model.RollbackResponse
 import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.SendMessageRequest
 import com.pocketagy.app.core.model.SendMessageResponse
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.StagedUpload
+import com.pocketagy.app.core.model.StepQuoteInput
+import com.pocketagy.app.core.model.SubagentDetailResponse
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.core.model.UpdateConversationRequest
 import com.pocketagy.app.core.model.UpdateProjectRequest
@@ -41,6 +51,7 @@ import com.pocketagy.app.core.storage.CachedConversationEntity
 import com.pocketagy.app.core.storage.CachedProjectEntity
 import com.pocketagy.app.core.storage.CachedTranscriptStepEntity
 import com.pocketagy.app.core.storage.ConnectionStore
+import com.pocketagy.app.core.storage.ConnectionStoreSnapshot
 import com.pocketagy.app.core.storage.PocketAgyDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -60,6 +71,8 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import java.time.Instant
+import java.util.Collections
+import java.util.concurrent.atomic.AtomicLong
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -81,12 +94,28 @@ class PocketAgyRepository @Inject constructor(
      * so Room invalidations only JSON-decode newly added or modified steps instead of
      * re-parsing the entire transcript on every step arrival.
      */
-    private val decodedStepCache = LruCache<String, TranscriptStep>(512)
+    private val decodedStepCache = LruCache<String, TranscriptStep>(1024)
 
-    /** Micro-batch queue for incoming WebSocket transcript steps (flushed every ~35ms). */
+    /** Memory-bounded cache for downloaded conversation media bytes (12 MB max). */
+    private val mediaBytesCache = object : LruCache<String, Pair<String, ByteArray>>(12 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Pair<String, ByteArray>): Int =
+            value.second.size.coerceAtLeast(1)
+    }
+
+    /** Micro-batch queue for incoming WebSocket transcript steps (leading-edge flush). */
     private val pendingStepWrites = Channel<CachedTranscriptStepEntity>(Channel.UNLIMITED)
 
+    /** Tracks conversations whose decoded cached steps contained legacy `<truncated ` markers. */
+    private val conversationsWithTruncatedSteps = Collections.synchronizedSet(mutableSetOf<String>())
+
+    /** Tracks conversations already force-rehydrated once to replace legacy truncated Room steps. */
+    private val rehydratedTruncatedConversations = Collections.synchronizedSet(mutableSetOf<String>())
+
+    private val lastTranscriptPruneAtMs = AtomicLong(0L)
+
     val connection: SharedFlow<ConnectionConfig> = connectionStore.connectionFlow
+    val connectionSnapshot: SharedFlow<ConnectionStoreSnapshot> = connectionStore.snapshotFlow
+    val hostProfiles: SharedFlow<List<HostProfile>> = connectionStore.profilesFlow
     val isConnectionHydrated: StateFlow<Boolean> = connectionStore.isHydrated
     val socketState: StateFlow<SocketState> = socket.connectionState
     val isOnline: StateFlow<Boolean> = networkMonitor.isOnline
@@ -120,18 +149,70 @@ class PocketAgyRepository @Inject constructor(
 
     fun observeTranscript(conversationId: String): Flow<List<TranscriptStep>> =
         dao.observeSteps(conversationId)
-            .map { entities ->
-                entities.mapNotNull { entity ->
-                    val cacheKey = "${entity.conversationId}|${entity.stepIndex}|${entity.payloadJson.hashCode()}"
-                    decodedStepCache.get(cacheKey) ?: runCatching {
-                        json.decodeFromString(TranscriptStep.serializer(), entity.payloadJson)
-                    }.getOrNull()?.also { decoded ->
-                        decodedStepCache.put(cacheKey, decoded)
-                    }
-                }
-            }
+            .map { entities -> decodeStepEntities(entities) }
             .flowOn(Dispatchers.Default)
             .distinctUntilChanged()
+
+    fun observeRecentTranscript(
+        conversationId: String,
+        limit: Int = DEFAULT_TRANSCRIPT_WINDOW_SIZE,
+    ): Flow<List<TranscriptStep>> =
+        dao.observeRecentSteps(conversationId, limit.coerceAtLeast(20))
+            .map { entities -> decodeStepEntities(entities) }
+            .flowOn(Dispatchers.Default)
+            .distinctUntilChanged()
+
+    suspend fun getCachedStepCount(conversationId: String): Int =
+        runCatching { dao.countSteps(conversationId) }.getOrDefault(0)
+
+    suspend fun loadOlderTranscriptSteps(
+        conversationId: String,
+        beforeStepIndex: Int,
+        limit: Int = DEFAULT_TRANSCRIPT_WINDOW_SIZE,
+    ): Result<Boolean> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val response = api.getTranscript(
+            baseUrl = baseUrl,
+            accessToken = token,
+            conversationId = conversationId,
+            afterStepIndex = -1,
+            beforeStepIndex = beforeStepIndex,
+            limit = limit,
+        ).getOrThrow()
+        if (response.steps.isNotEmpty()) {
+            val entities = response.steps.map { step ->
+                val payload = json.encodeToString(TranscriptStep.serializer(), step)
+                decodedStepCache.put("$conversationId|${step.stepIndex}|${payload.hashCode()}", step)
+                CachedTranscriptStepEntity(
+                    conversationId = conversationId,
+                    stepIndex = step.stepIndex,
+                    payloadJson = payload,
+                )
+            }
+            dao.upsertSteps(entities)
+        }
+        response.hasMore
+    }
+
+    private fun decodeStepEntities(
+        entities: List<CachedTranscriptStepEntity>,
+    ): List<TranscriptStep> = entities.mapNotNull { entity ->
+        val cacheKey = "${entity.conversationId}|${entity.stepIndex}|${entity.payloadJson.hashCode()}"
+        val decoded = decodedStepCache.get(cacheKey) ?: runCatching {
+            json.decodeFromString(TranscriptStep.serializer(), entity.payloadJson)
+        }.getOrNull()?.also { step ->
+            decodedStepCache.put(cacheKey, step)
+        }
+        if (
+            decoded != null &&
+            !rehydratedTruncatedConversations.contains(entity.conversationId) &&
+            (decoded.content?.contains("<truncated ") == true ||
+                decoded.thinking?.contains("<truncated ") == true)
+        ) {
+            conversationsWithTruncatedSteps.add(entity.conversationId)
+        }
+        decoded
+    }
 
     suspend fun checkHealth(baseUrl: String): Result<HealthResponse> =
         suspendRunCatching {
@@ -143,6 +224,7 @@ class PocketAgyRepository @Inject constructor(
         baseUrl: String,
         pin: String,
         deviceName: String,
+        profileLabel: String? = null,
     ): Result<PairExchangeResponse> = suspendRunCatching {
         val normalizedUrl = baseUrl.trim().trimEnd('/')
         api.checkHealth(normalizedUrl).getOrThrow()
@@ -152,14 +234,94 @@ class PocketAgyRepository @Inject constructor(
             deviceName = deviceName.trim(),
         ).getOrThrow()
 
+        val previous = connectionStore.currentConfigOrNull()
+        val switchingHost = previous != null &&
+            (!previous.baseUrl.equals(normalizedUrl, ignoreCase = true) ||
+                previous.deviceId != exchange.deviceId)
+        if (switchingHost) {
+            socket.disconnect()
+            decodedStepCache.evictAll()
+            mediaBytesCache.evictAll()
+            rehydratedTruncatedConversations.clear()
+            dao.clearAll()
+        }
+
         connectionStore.saveConnection(
             baseUrl = normalizedUrl,
             accessToken = exchange.accessToken,
             hostName = exchange.hostName,
             deviceId = exchange.deviceId,
+            customLabel = profileLabel,
         )
         socket.connect(normalizedUrl, exchange.accessToken)
         exchange
+    }
+
+    suspend fun switchHostProfile(profileId: String): Result<Unit> = suspendRunCatching {
+        val currentId = connectionStore.currentSnapshotOrNull()?.activeProfileId
+        if (currentId == profileId) {
+            return@suspendRunCatching
+        }
+        socket.disconnect()
+        decodedStepCache.evictAll()
+        mediaBytesCache.evictAll()
+        rehydratedTruncatedConversations.clear()
+        conversationsWithTruncatedSteps.clear()
+        dao.clearAll()
+
+        val switched = connectionStore.switchProfile(profileId)
+        if (switched) {
+            val fresh = connectionStore.connectionFlow.first { it.activeProfileId == profileId }
+            val token = fresh.accessToken
+            if (!token.isNullOrBlank()) {
+                socket.connect(fresh.baseUrl, token)
+            }
+        }
+    }
+
+    suspend fun renameHostProfile(profileId: String, newLabel: String): Result<Unit> = suspendRunCatching {
+        connectionStore.renameProfile(profileId, newLabel)
+    }
+
+    suspend fun removeHostProfile(profileId: String): Result<Unit> = suspendRunCatching {
+        val wasActive = connectionStore.currentSnapshotOrNull()?.activeProfileId == profileId
+        if (wasActive) {
+            socket.disconnect()
+            decodedStepCache.evictAll()
+            mediaBytesCache.evictAll()
+            rehydratedTruncatedConversations.clear()
+            dao.clearAll()
+        }
+        connectionStore.removeProfile(profileId)
+        if (wasActive) {
+            val next = connectionStore.connectionFlow.first()
+            val token = next.accessToken
+            if (!token.isNullOrBlank()) {
+                socket.connect(next.baseUrl, token)
+            }
+        }
+    }
+
+    suspend fun updateProfileEndpoints(
+        profileId: String,
+        lanUrl: String? = null,
+        remoteUrl: String? = null,
+        useRemoteEndpoint: Boolean? = null,
+    ): Result<Unit> = suspendRunCatching {
+        val wasActive = connectionStore.currentSnapshotOrNull()?.activeProfileId == profileId
+        connectionStore.updateProfileEndpoints(
+            profileId = profileId,
+            lanUrl = lanUrl,
+            remoteUrl = remoteUrl,
+            useRemoteEndpoint = useRemoteEndpoint,
+        )
+        if (wasActive) {
+            val updated = connectionStore.connectionFlow.first()
+            val token = updated.accessToken
+            if (!token.isNullOrBlank()) {
+                socket.switchEndpoint(updated.baseUrl, token)
+            }
+        }
     }
 
     suspend fun startSocket(): Result<Unit> = suspendRunCatching {
@@ -182,7 +344,15 @@ class PocketAgyRepository @Inject constructor(
         socket.disconnect()
         connectionStore.clearToken()
         decodedStepCache.evictAll()
+        mediaBytesCache.evictAll()
+        rehydratedTruncatedConversations.clear()
+        conversationsWithTruncatedSteps.clear()
         dao.clearAll()
+        val next = connectionStore.connectionFlow.first()
+        val nextToken = next.accessToken
+        if (!nextToken.isNullOrBlank()) {
+            socket.connect(next.baseUrl, nextToken)
+        }
     }
 
     suspend fun switchBaseUrl(newBaseUrl: String): Result<Unit> = suspendRunCatching {
@@ -255,22 +425,55 @@ class PocketAgyRepository @Inject constructor(
         ).getOrThrow()
         val entities = response.conversations.map { it.toEntity() }
         val isCompleteActiveSnapshot =
-            projectId == null && !includeArchived && pageToken == null && response.nextPageToken == null
+            response.isCompleteSnapshot &&
+                projectId == null &&
+                !includeArchived &&
+                pageToken == null &&
+                response.nextPageToken == null
         if (isCompleteActiveSnapshot) {
             dao.reconcileActiveConversations(entities)
-            runCatching { dao.pruneStaleTranscriptSteps(MAX_CACHED_TRANSCRIPT_CONVERSATIONS) }
+            val nowMs = System.currentTimeMillis()
+            val lastPrune = lastTranscriptPruneAtMs.get()
+            if (nowMs - lastPrune >= PRUNE_TRANSCRIPTS_INTERVAL_MS &&
+                lastTranscriptPruneAtMs.compareAndSet(lastPrune, nowMs)
+            ) {
+                runCatching { dao.pruneStaleTranscriptSteps(MAX_CACHED_TRANSCRIPT_CONVERSATIONS) }
+            }
         } else {
             dao.upsertConversations(entities)
         }
         response.conversations
     }
 
+    suspend fun refreshConversation(
+        conversationId: String,
+    ): Result<ConversationSummary> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val fresh = api.getConversation(
+            baseUrl = baseUrl,
+            accessToken = token,
+            conversationId = conversationId,
+        ).getOrThrow()
+        dao.upsertConversation(fresh.toEntity())
+        fresh
+    }
+
     suspend fun refreshTranscript(
         conversationId: String,
         limit: Int? = null,
+        forceFull: Boolean = false,
     ): Result<List<TranscriptStep>> = suspendRunCatching {
         val (baseUrl, token) = requireCredentials()
-        val afterStepIndex = dao.maxStepIndex(conversationId) ?: -1
+        val needsTruncatedSelfHeal = !forceFull &&
+            conversationsWithTruncatedSteps.remove(conversationId) &&
+            !rehydratedTruncatedConversations.contains(conversationId)
+        val maxCached = if (forceFull || needsTruncatedSelfHeal) null else dao.maxStepIndex(conversationId)
+        // Re-check tail step (maxCached - 1) so in-place RUNNING -> DONE updates are never missed
+        val afterStepIndex = if (maxCached != null) {
+            (maxCached - 1).coerceAtLeast(-1)
+        } else {
+            -1
+        }
         val response = api.getTranscript(
             baseUrl = baseUrl,
             accessToken = token,
@@ -278,6 +481,9 @@ class PocketAgyRepository @Inject constructor(
             afterStepIndex = afterStepIndex,
             limit = limit,
         ).getOrThrow()
+        if (needsTruncatedSelfHeal) {
+            rehydratedTruncatedConversations.add(conversationId)
+        }
         if (response.steps.isNotEmpty()) {
             val entities = response.steps.map { step ->
                 val payload = json.encodeToString(TranscriptStep.serializer(), step)
@@ -291,8 +497,8 @@ class PocketAgyRepository @Inject constructor(
             dao.upsertSteps(entities)
             val maxIndex = response.steps.maxOf { it.stepIndex }
             socket.advanceStepCursor(conversationId, maxIndex)
-        } else if (afterStepIndex >= 0) {
-            socket.advanceStepCursor(conversationId, afterStepIndex)
+        } else if (maxCached != null) {
+            socket.advanceStepCursor(conversationId, maxCached)
         }
         response.steps
     }
@@ -303,8 +509,10 @@ class PocketAgyRepository @Inject constructor(
         title: String? = null,
         model: String? = null,
         effort: String? = null,
+        permissionMode: PermissionMode? = null,
         prompt: String? = null,
         attachmentIds: List<String> = emptyList(),
+        quotes: List<StepQuoteInput> = emptyList(),
     ): Result<ConversationSummary> = suspendRunCatching {
         val (baseUrl, token) = requireCredentials()
         val created = api.createConversation(
@@ -316,8 +524,10 @@ class PocketAgyRepository @Inject constructor(
                 title = title,
                 model = model,
                 effort = effort,
+                permissionMode = permissionMode,
                 prompt = prompt,
                 attachmentIds = attachmentIds,
+                quotes = quotes,
             ),
         ).getOrThrow()
         dao.upsertConversation(created.toEntity())
@@ -330,6 +540,9 @@ class PocketAgyRepository @Inject constructor(
         model: String? = null,
         effort: String? = null,
         attachmentIds: List<String> = emptyList(),
+        deliveryMode: String? = null,
+        delaySeconds: Int? = null,
+        quotes: List<StepQuoteInput> = emptyList(),
     ): Result<SendMessageResponse> = suspendRunCatching {
         val (baseUrl, token) = requireCredentials()
         api.sendMessage(
@@ -341,8 +554,90 @@ class PocketAgyRepository @Inject constructor(
                 model = model,
                 effort = effort,
                 attachmentIds = attachmentIds,
+                deliveryMode = deliveryMode,
+                delaySeconds = delaySeconds,
+                quotes = quotes,
             ),
         ).getOrThrow()
+    }
+
+    suspend fun listQueue(conversationId: String): Result<List<QueuedMessageItem>> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.listQueue(baseUrl, token, conversationId).getOrThrow().items
+    }
+
+    suspend fun sendQueuedNow(conversationId: String, itemId: String): Result<Unit> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.sendQueuedNow(baseUrl, token, conversationId, itemId).getOrThrow()
+    }
+
+    suspend fun updateQueuedItem(
+        conversationId: String,
+        itemId: String,
+        content: String,
+    ): Result<QueuedMessageItem> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.updateQueuedItem(baseUrl, token, conversationId, itemId, content).getOrThrow()
+    }
+
+    suspend fun cancelQueuedItem(conversationId: String, itemId: String): Result<Unit> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.cancelQueuedItem(baseUrl, token, conversationId, itemId).getOrThrow()
+    }
+
+    suspend fun setPermissionMode(
+        conversationId: String,
+        mode: PermissionMode,
+    ): Result<ConversationSummary> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val updated = api.setPermissionMode(baseUrl, token, conversationId, mode).getOrThrow()
+        dao.upsertConversation(updated.toEntity())
+        updated
+    }
+
+    suspend fun rollbackToStep(
+        conversationId: String,
+        targetStepIndex: Int,
+    ): Result<RollbackResponse> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val res = api.rollbackToStep(baseUrl, token, conversationId, targetStepIndex).getOrThrow()
+        val entities = res.steps.map { step ->
+            val payload = json.encodeToString(TranscriptStep.serializer(), step)
+            decodedStepCache.put("$conversationId|${step.stepIndex}|${payload.hashCode()}", step)
+            CachedTranscriptStepEntity(
+                conversationId = conversationId,
+                stepIndex = step.stepIndex,
+                payloadJson = payload,
+            )
+        }
+        dao.replaceStepsForConversation(conversationId, entities)
+        val maxIdx = res.steps.maxOfOrNull { it.stepIndex } ?: -1
+        socket.resetStepCursor(conversationId, maxIdx)
+        res
+    }
+
+    suspend fun getConversationMediaBytes(
+        conversationId: String,
+        mediaId: String,
+    ): Result<Pair<String, ByteArray>> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val cacheKey = "$baseUrl|$conversationId|$mediaId"
+        mediaBytesCache.get(cacheKey)?.let { return@suspendRunCatching it }
+        val fetched = api.getConversationMedia(baseUrl, token, conversationId, mediaId).getOrThrow()
+        mediaBytesCache.put(cacheKey, fetched)
+        fetched
+    }
+
+    suspend fun getProjectFileRawBytes(
+        projectId: String,
+        path: String,
+    ): Result<Pair<String, ByteArray>> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        val cacheKey = "$baseUrl|proj|$projectId|$path"
+        mediaBytesCache.get(cacheKey)?.let { return@suspendRunCatching it }
+        val fetched = api.getProjectFileRaw(baseUrl, token, projectId, path).getOrThrow()
+        mediaBytesCache.put(cacheKey, fetched)
+        fetched
     }
 
     suspend fun updateConversation(
@@ -387,6 +682,32 @@ class PocketAgyRepository @Inject constructor(
     ): Result<Pair<String, ByteArray>> = suspendRunCatching {
         val (baseUrl, token) = requireCredentials()
         api.getArtifactContent(baseUrl, token, conversationId, path).getOrThrow()
+    }
+
+    suspend fun getSubagentDetail(
+        conversationId: String,
+        subagentConversationId: String,
+    ): Result<SubagentDetailResponse> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.getSubagentDetail(baseUrl, token, conversationId, subagentConversationId).getOrThrow()
+    }
+
+    suspend fun getAkagiRooms(): Result<AkagiRoomsSnapshot> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.getAkagiRooms(baseUrl, token).getOrThrow()
+    }
+
+    suspend fun summonAkagi(
+        roomId: String,
+        name: String? = null,
+    ): Result<AkagiSummonResponse> = suspendRunCatching {
+        val (baseUrl, token) = requireCredentials()
+        api.summonAkagi(
+            baseUrl = baseUrl,
+            accessToken = token,
+            roomId = roomId,
+            body = AkagiSummonRequest(name = name),
+        ).getOrThrow()
     }
 
     suspend fun listModels(forceRefresh: Boolean = false): Result<List<ModelOption>> = suspendRunCatching {
@@ -516,7 +837,8 @@ class PocketAgyRepository @Inject constructor(
     }
 
     suspend fun watchConversation(conversationId: String): Result<Unit> = suspendRunCatching {
-        val lastStepIndex = dao.maxStepIndex(conversationId) ?: -1
+        val maxCached = dao.maxStepIndex(conversationId)
+        val lastStepIndex = if (maxCached != null) (maxCached - 1).coerceAtLeast(-1) else -1
         val config = connectionStore.currentConfigOrNull() ?: connectionStore.connectionFlow.first()
         val token = config.accessToken
         if (!token.isNullOrBlank() && socket.connectionState.value == SocketState.DISCONNECTED) {
@@ -529,17 +851,28 @@ class PocketAgyRepository @Inject constructor(
         socket.unsubscribe(conversationId)
     }
 
+    /**
+     * Leading-edge SQLite write drainer: persists a single live arriving step immediately
+     * (0 ms added latency), then coalesces rapid burst replays into a single 35 ms transaction.
+     */
     private suspend fun drainStepWriteBatches() {
         val batch = ArrayList<CachedTranscriptStepEntity>(32)
         while (true) {
             val first = pendingStepWrites.receive()
             batch.clear()
             batch.add(first)
-            // Coalesce burst transcript replays / rapid steps into a single SQLite transaction
-            delay(STEP_BATCH_WINDOW_MS)
+            // Drain any immediately ready items without sleeping first
             while (batch.size < MAX_STEP_BATCH_SIZE) {
-                val next = pendingStepWrites.tryReceive().getOrNull() ?: break
-                batch.add(next)
+                val ready = pendingStepWrites.tryReceive().getOrNull() ?: break
+                batch.add(ready)
+            }
+            // Only apply burst-coalescing delay when multiple steps are already arriving back-to-back
+            if (batch.size > 1 && batch.size < MAX_STEP_BATCH_SIZE) {
+                delay(STEP_BATCH_WINDOW_MS)
+                while (batch.size < MAX_STEP_BATCH_SIZE) {
+                    val next = pendingStepWrites.tryReceive().getOrNull() ?: break
+                    batch.add(next)
+                }
             }
             runCatching {
                 dao.upsertSteps(batch.toList())
@@ -566,11 +899,33 @@ class PocketAgyRepository @Inject constructor(
                 }
             }
 
+            is ServerFrame.TranscriptResetFrame -> {
+                runCatching {
+                    val entities = frame.steps.map { step ->
+                        val payload = json.encodeToString(TranscriptStep.serializer(), step)
+                        decodedStepCache.put(
+                            "${frame.conversationId}|${step.stepIndex}|${payload.hashCode()}",
+                            step,
+                        )
+                        CachedTranscriptStepEntity(
+                            conversationId = frame.conversationId,
+                            stepIndex = step.stepIndex,
+                            payloadJson = payload,
+                        )
+                    }
+                    dao.replaceStepsForConversation(frame.conversationId, entities)
+                    socket.resetStepCursor(frame.conversationId, frame.latestStepIndex, frame.seq)
+                }
+            }
+
             is ServerFrame.ConversationStateFrame -> {
                 runCatching {
                     dao.updateConversationState(
                         id = frame.conversationId,
                         runState = frame.runState.toWireValue(),
+                        activityPhase = frame.activityPhase?.toWireValue(),
+                        activeBackgroundTaskCount = frame.activeBackgroundTaskCount,
+                        awaitingDesktopInput = frame.awaitingDesktopInput,
                         title = frame.title,
                         updatedAtIso = frame.updatedAt,
                         updatedAtMs = parseIsoMillis(frame.updatedAt),
@@ -654,6 +1009,10 @@ class PocketAgyRepository @Inject constructor(
             title = title,
             summary = summary,
             runState = runState.toWireValue(),
+            activityPhase = activityPhase?.toWireValue(),
+            activeBackgroundTaskCount = activeBackgroundTaskCount,
+            activeSubagentCount = activeSubagentCount,
+            awaitingDesktopInput = awaitingDesktopInput,
             pinned = pinned,
             starred = starred,
             archived = archived,
@@ -682,6 +1041,10 @@ class PocketAgyRepository @Inject constructor(
             title = title,
             summary = summary,
             runState = runState.toRunState(),
+            activityPhase = activityPhase?.toActivityPhase(),
+            activeBackgroundTaskCount = activeBackgroundTaskCount,
+            activeSubagentCount = activeSubagentCount,
+            awaitingDesktopInput = awaitingDesktopInput,
             pinned = pinned,
             starred = starred,
             archived = archived,
@@ -718,9 +1081,23 @@ class PocketAgyRepository @Inject constructor(
         else -> RunState.IDLE
     }
 
+    private fun ActivityPhase.toWireValue(): String = when (this) {
+        ActivityPhase.FOREGROUND_BUSY -> "foreground_busy"
+        ActivityPhase.BACKGROUND_ONLY -> "background_only"
+        ActivityPhase.IDLE -> "idle"
+    }
+
+    private fun String.toActivityPhase(): ActivityPhase = when (this.lowercase()) {
+        "foreground_busy" -> ActivityPhase.FOREGROUND_BUSY
+        "background_only" -> ActivityPhase.BACKGROUND_ONLY
+        else -> ActivityPhase.IDLE
+    }
+
     private companion object {
         const val STEP_BATCH_WINDOW_MS = 35L
         const val MAX_STEP_BATCH_SIZE = 128
         const val MAX_CACHED_TRANSCRIPT_CONVERSATIONS = 80
+        const val PRUNE_TRANSCRIPTS_INTERVAL_MS = 10L * 60L * 1000L
+        const val DEFAULT_TRANSCRIPT_WINDOW_SIZE = 80
     }
 }

@@ -31,6 +31,7 @@ import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -67,11 +68,14 @@ import com.pocketagy.app.core.model.WorkspaceFileContent
 import com.pocketagy.app.core.model.WorkspaceFileEntry
 import com.pocketagy.app.ui.common.HapticCue
 import com.pocketagy.app.ui.common.performPocketHaptic
+import com.pocketagy.app.ui.components.ImageLightboxDialog
 import com.pocketagy.app.ui.components.markdown.CodeBlockCard
 import com.pocketagy.app.ui.components.markdown.MarkdownText
+import com.pocketagy.app.ui.theme.StatusBackgroundTask
 import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.StatusWarning
+import com.pocketagy.app.ui.viewmodel.OpenedWorkspaceImage
 import kotlinx.coroutines.delay
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -424,6 +428,7 @@ fun ProjectFilesDialog(
     isLoadingList: Boolean,
     listError: String?,
     openedFile: WorkspaceFileContent?,
+    openedImage: OpenedWorkspaceImage? = null,
     isLoadingFile: Boolean,
     fileError: String?,
     onNavigateDir: (String) -> Unit,
@@ -650,6 +655,19 @@ fun ProjectFilesDialog(
             }
         }
     }
+
+    openedImage?.let { img ->
+        ImageLightboxDialog(
+            title = img.fileName,
+            subtitle = img.relativePath,
+            mimeType = img.mimeType,
+            bitmap = img.bitmap,
+            rawBytes = img.rawBytes,
+            isLoading = img.isLoading,
+            error = img.error,
+            onDismiss = onCloseFile,
+        )
+    }
 }
 
 @Composable
@@ -728,12 +746,16 @@ private fun WorkspaceEntryRow(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             Icon(
-                imageVector = if (entry.isDirectory) Icons.Rounded.Folder else Icons.Rounded.Description,
+                imageVector = when {
+                    entry.isDirectory -> Icons.Rounded.Folder
+                    entry.isImage -> Icons.Rounded.Image
+                    else -> Icons.Rounded.Description
+                },
                 contentDescription = null,
-                tint = if (entry.isDirectory) {
-                    MaterialTheme.colorScheme.primary
-                } else {
-                    MaterialTheme.colorScheme.onSurfaceVariant
+                tint = when {
+                    entry.isDirectory -> MaterialTheme.colorScheme.primary
+                    entry.isImage -> StatusBackgroundTask
+                    else -> MaterialTheme.colorScheme.onSurfaceVariant
                 },
                 modifier = Modifier.size(18.dp),
             )

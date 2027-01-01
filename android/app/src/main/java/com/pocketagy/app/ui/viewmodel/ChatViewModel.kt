@@ -4,18 +4,32 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.util.LruCache
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocketagy.app.core.akagi.AkagiTimerEngine
 import com.pocketagy.app.core.media.AttachmentReader
+import com.pocketagy.app.core.model.ActivityPhase
+import com.pocketagy.app.core.model.ContextUsage
 import com.pocketagy.app.core.model.ConversationOverview
 import com.pocketagy.app.core.model.EngineKind
+import com.pocketagy.app.core.model.PermissionMode
+import com.pocketagy.app.core.model.QueuedMessageItem
 import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.ServerFrame
+import com.pocketagy.app.core.model.StepAttachment
+import com.pocketagy.app.core.model.StepQuoteInput
+import com.pocketagy.app.core.model.SubagentDetailResponse
+import com.pocketagy.app.core.model.SubagentItem
 import com.pocketagy.app.core.model.ToolCallItem
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.core.network.BridgeApiException
+import com.pocketagy.app.core.network.SocketState
+import com.pocketagy.app.core.storage.SettingsStore
 import com.pocketagy.app.data.PocketAgyRepository
+import com.pocketagy.app.ui.chat.ChatDisplayItem
+import com.pocketagy.app.ui.chat.TranscriptDisplayNormalizer
 import com.pocketagy.app.ui.chat.composer.AttachmentUploadStatus
 import com.pocketagy.app.ui.chat.composer.DraftAttachment
 import com.pocketagy.app.ui.chat.composer.EffortLevel
@@ -32,9 +46,11 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
@@ -76,10 +92,36 @@ data class OpenedArtifactUi(
     val error: String? = null,
 )
 
+data class LightboxImageUi(
+    val title: String,
+    val subtitle: String? = null,
+    val mimeType: String = "image/png",
+    val bitmap: Bitmap? = null,
+    val rawBytes: ByteArray? = null,
+    val isLoading: Boolean = false,
+    val error: String? = null,
+)
+
+data class OpenedSubagentUi(
+    val conversationId: String,
+    val role: String,
+    val typeName: String? = null,
+    val status: String = "done",
+    val detail: SubagentDetailResponse? = null,
+    val isLoading: Boolean = false,
+    val error: String? = null,
+)
+
 @Immutable
 data class ChatChromeState(
     val activeConversationId: String? = null,
     val selectedEngine: EngineKind = EngineKind.LIVE_AGY2,
+    val activityPhase: ActivityPhase = ActivityPhase.IDLE,
+    val activeBackgroundTaskCount: Int = 0,
+    val permissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
+    val isPermissionModeFromSettings: Boolean = true,
+    val contextUsage: ContextUsage? = null,
+    val queuedMessages: List<QueuedMessageItem> = emptyList(),
     val awaitingDesktopInput: Boolean = false,
     val isPendingTurn: Boolean = false,
     val artifactCount: Int = 0,
@@ -90,6 +132,7 @@ data class ChatChromeState(
 data class ChatDraftState(
     val draft: String = "",
     val attachments: List<DraftAttachment> = emptyList(),
+    val quotes: List<StepQuoteInput> = emptyList(),
     val isSending: Boolean = false,
 )
 
@@ -97,7 +140,10 @@ data class ChatDraftState(
 data class ChatTranscriptState(
     val conversationId: String? = null,
     val steps: List<TranscriptStep> = emptyList(),
+    val displayItems: List<ChatDisplayItem> = emptyList(),
     val pendingMessages: List<PendingUserMessage> = emptyList(),
+    val hasOlderSteps: Boolean = false,
+    val isLoadingOlder: Boolean = false,
     val isLoading: Boolean = false,
 )
 
@@ -105,33 +151,63 @@ data class ChatOverlayState(
     val overview: ConversationOverview? = null,
     val isLoadingOverview: Boolean = false,
     val openedArtifact: OpenedArtifactUi? = null,
+    val openedSubagent: OpenedSubagentUi? = null,
+    val lightboxImage: LightboxImageUi? = null,
     val pendingPermission: ServerFrame.AcpPermissionRequestFrame? = null,
+    val pendingPermissionCount: Int = 0,
     val pendingElicitation: ServerFrame.AcpElicitationRequestFrame? = null,
+    val pendingElicitationCount: Int = 0,
     val isSubmittingInteractive: Boolean = false,
+    val isRollingBack: Boolean = false,
+    val recoveringTimerId: String? = null,
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @HiltViewModel
 class ChatViewModel @Inject constructor(
     private val repository: PocketAgyRepository,
+    private val settingsStore: SettingsStore,
+    private val akagiTimerEngine: AkagiTimerEngine,
 ) : ViewModel() {
 
     private val activeConversationIdFlow = MutableStateFlow<String?>(null)
     private val _selectedEngine = MutableStateFlow(EngineKind.LIVE_AGY2)
+    private val _activityPhase = MutableStateFlow(ActivityPhase.IDLE)
+    private val _activeBackgroundTaskCount = MutableStateFlow(0)
+    private val _sessionPermissionMode = MutableStateFlow<PermissionMode?>(null)
+    private val _contextUsage = MutableStateFlow<ContextUsage?>(null)
+    private val _queuedMessages = MutableStateFlow<List<QueuedMessageItem>>(emptyList())
     private val _draft = MutableStateFlow("")
     private val _attachments = MutableStateFlow<List<DraftAttachment>>(emptyList())
+    private val _draftQuotes = MutableStateFlow<List<StepQuoteInput>>(emptyList())
     private val _isSending = MutableStateFlow(false)
     private val _awaitingDesktopInput = MutableStateFlow(false)
     private val _isPendingTurn = MutableStateFlow(false)
     private val _overview = MutableStateFlow<ConversationOverview?>(null)
     private val _isLoadingOverview = MutableStateFlow(false)
     private val _openedArtifact = MutableStateFlow<OpenedArtifactUi?>(null)
+    private val _openedSubagent = MutableStateFlow<OpenedSubagentUi?>(null)
+    private val _lightboxImage = MutableStateFlow<LightboxImageUi?>(null)
     private val _streamingStep = MutableStateFlow<TranscriptStep?>(null)
     private val _pendingMessages = MutableStateFlow<List<PendingUserMessage>>(emptyList())
     private val _permissionQueue = MutableStateFlow<List<ServerFrame.AcpPermissionRequestFrame>>(emptyList())
     private val _elicitationQueue = MutableStateFlow<List<ServerFrame.AcpElicitationRequestFrame>>(emptyList())
     private val _isSubmittingInteractive = MutableStateFlow(false)
+    private val _isRollingBack = MutableStateFlow(false)
+    private val _recoveringTimerId = MutableStateFlow<String?>(null)
     private val _snackbarMessage = MutableStateFlow<String?>(null)
+    private val _transcriptWindowLimit = MutableStateFlow(INITIAL_TRANSCRIPT_WINDOW)
+    private val _isLoadingOlder = MutableStateFlow(false)
+    private val _hasOlderOnBridge = MutableStateFlow(false)
+
+    // Byte-bounded 8 MB thumbnail bitmap cache (prevents OOM on high-res image chats)
+    private val mediaThumbnailCache = object : LruCache<String, Bitmap>(8 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int =
+            value.allocationByteCount.coerceAtLeast(1)
+    }
+    private var lightboxJob: Job? = null
+    private var subagentJob: Job? = null
+    private var loadOlderJob: Job? = null
 
     /** Per-conversation draft/attachment cache so switching chats never destroys typed prompts. */
     private val savedDraftsByKey = mutableMapOf<String, Pair<String, List<DraftAttachment>>>()
@@ -141,6 +217,7 @@ class ChatViewModel @Inject constructor(
     private var overviewJob: Job? = null
     private var artifactJob: Job? = null
     private var pendingTurnGraceJob: Job? = null
+    private var inFlightSendCount: Int = 0
 
     // Coalesced ACP delta buffer (~30fps / 33ms flush) to avoid 60+ Compose recompositions/sec
     private val streamLock = Any()
@@ -156,27 +233,46 @@ class ChatViewModel @Inject constructor(
     private data class LoadedTranscript(
         val conversationId: String?,
         val steps: List<TranscriptStep>,
+        val displayItems: List<ChatDisplayItem>,
+        val hasOlderCached: Boolean,
         val isLoading: Boolean,
     )
 
     private val loadedTranscriptFlow: Flow<LoadedTranscript> =
-        activeConversationIdFlow.flatMapLatest { conversationId ->
+        combine(activeConversationIdFlow, _transcriptWindowLimit) { convId, limit ->
+            convId to limit
+        }.flatMapLatest { (conversationId, limit) ->
             if (conversationId == null) {
-                flowOf(LoadedTranscript(conversationId = null, steps = emptyList(), isLoading = false))
+                flowOf(
+                    LoadedTranscript(
+                        conversationId = null,
+                        steps = emptyList(),
+                        displayItems = emptyList(),
+                        hasOlderCached = false,
+                        isLoading = false,
+                    ),
+                )
             } else {
-                repository.observeTranscript(conversationId)
+                repository.observeRecentTranscript(conversationId, limit)
                     .map { steps ->
+                        val displayItems = TranscriptDisplayNormalizer.buildDisplayItems(steps)
+                        val oldestIdx = steps.firstOrNull()?.stepIndex ?: 0
                         LoadedTranscript(
                             conversationId = conversationId,
                             steps = steps,
+                            displayItems = displayItems,
+                            hasOlderCached = steps.size >= limit && oldestIdx > 0,
                             isLoading = false,
                         )
                     }
+                    .flowOn(Dispatchers.Default)
                     .onStart {
                         emit(
                             LoadedTranscript(
                                 conversationId = conversationId,
                                 steps = emptyList(),
+                                displayItems = emptyList(),
+                                hasOlderCached = false,
                                 isLoading = true,
                             ),
                         )
@@ -187,11 +283,12 @@ class ChatViewModel @Inject constructor(
     val transcriptState: StateFlow<ChatTranscriptState> = combine(
         loadedTranscriptFlow,
         _pendingMessages,
-    ) { loaded, pending ->
+        _isLoadingOlder,
+        _hasOlderOnBridge,
+    ) { loaded, pending, loadingOlder, hasOlderBridge ->
         val relevantPending = pending.filter { msg ->
             msg.conversationId == loaded.conversationId
         }
-        // Reconcile optimistic user bubbles once Room has persisted the matching user step
         val persistedUserContents = loaded.steps
             .asSequence()
             .filter { it.role == "user" }
@@ -201,50 +298,62 @@ class ChatViewModel @Inject constructor(
             if (msg.status == PendingSendStatus.FAILED) {
                 true
             } else {
-                // Keep until a matching user step appears near the tail of the transcript
-                val tailUsers = persistedUserContents.takeLast(4)
-                msg.content.trim() !in tailUsers
+                val tailUsers = persistedUserContents.takeLast(6)
+                val expected = msg.content.trim()
+                tailUsers.none { persisted ->
+                    persisted == expected ||
+                        persisted.startsWith(expected) ||
+                        persisted.endsWith(expected) ||
+                        persisted.replace("@[Quote]", "").trim() == expected
+                }
             }
-        }
-
-        // Complete streaming -> persisted handoff cleanly once Room emits the new assistant step
-        if (awaitingPersistedHandoff) {
-            val maxAssistantIdx = loaded.steps
-                .asSequence()
-                .filter { it.role == "assistant" }
-                .maxOfOrNull { it.stepIndex } ?: -1
-            if (maxAssistantIdx > lastPersistedAssistantStepIndex) {
-                clearStreamingBuffer()
-            }
-        } else {
-            lastPersistedAssistantStepIndex = loaded.steps
-                .asSequence()
-                .filter { it.role == "assistant" }
-                .maxOfOrNull { it.stepIndex } ?: -1
         }
 
         ChatTranscriptState(
             conversationId = loaded.conversationId,
             steps = loaded.steps,
+            displayItems = loaded.displayItems,
             pendingMessages = reconciledPending,
+            hasOlderSteps = loaded.hasOlderCached || hasOlderBridge,
+            isLoadingOlder = loadingOlder,
             isLoading = loaded.isLoading && loaded.steps.isEmpty() && reconciledPending.isEmpty(),
         )
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(5_000),
-        initialValue = ChatTranscriptState(),
-    )
+    }
+        .flowOn(Dispatchers.Default)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = ChatTranscriptState(),
+        )
 
     val streamingState: StateFlow<TranscriptStep?> = _streamingStep.asStateFlow()
+
+    /** Lean boolean for root lifecycle & background monitor keep-alive (avoids recomposing root on draft/queue changes). */
+    val hasActiveSessionWork: StateFlow<Boolean> = combine(
+        _isPendingTurn,
+        _isSending,
+        _activityPhase,
+        _activeBackgroundTaskCount,
+    ) { pendingTurn, sending, phase, bgCount ->
+        pendingTurn || sending || phase != ActivityPhase.IDLE || bgCount > 0
+    }
+        .distinctUntilChanged()
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000),
+            initialValue = false,
+        )
 
     val draftState: StateFlow<ChatDraftState> = combine(
         _draft,
         _attachments,
+        _draftQuotes,
         _isSending,
-    ) { draft, attachments, isSending ->
+    ) { draft, attachments, quotes, isSending ->
         ChatDraftState(
             draft = draft,
             attachments = attachments,
+            quotes = quotes,
             isSending = isSending,
         )
     }.stateIn(
@@ -253,16 +362,52 @@ class ChatViewModel @Inject constructor(
         initialValue = ChatDraftState(),
     )
 
+    private data class ActivityBundle(
+        val phase: ActivityPhase,
+        val bgCount: Int,
+        val permissionMode: PermissionMode,
+        val isFromSettings: Boolean,
+        val contextUsage: ContextUsage?,
+        val queuedMessages: List<QueuedMessageItem>,
+    )
+
+    private val activityBundleFlow: Flow<ActivityBundle> = combine(
+        _activityPhase,
+        _activeBackgroundTaskCount,
+        combine(_sessionPermissionMode, settingsStore.settings) { sessionMode, settings ->
+            val effective = sessionMode ?: settings.defaultPermissionMode
+            val fromSettings = sessionMode == null || sessionMode == settings.defaultPermissionMode
+            effective to fromSettings
+        },
+        _contextUsage,
+        _queuedMessages,
+    ) { phase, bgCount, (permMode, fromSettings), usage, queue ->
+        ActivityBundle(
+            phase = phase,
+            bgCount = bgCount,
+            permissionMode = permMode,
+            isFromSettings = fromSettings,
+            contextUsage = usage,
+            queuedMessages = queue,
+        )
+    }
+
     val chromeState: StateFlow<ChatChromeState> = combine(
         activeConversationIdFlow,
         _selectedEngine,
-        _awaitingDesktopInput,
-        _isPendingTurn,
+        combine(_awaitingDesktopInput, _isPendingTurn) { a, p -> a to p },
         combine(_overview, _snackbarMessage) { ov, msg -> (ov?.artifacts?.size ?: 0) to msg },
-    ) { convId, engine, awaitingDesktop, pendingTurn, (artifactCount, snackbar) ->
+        activityBundleFlow,
+    ) { convId, engine, (awaitingDesktop, pendingTurn), (artifactCount, snackbar), activity ->
         ChatChromeState(
             activeConversationId = convId,
             selectedEngine = engine,
+            activityPhase = activity.phase,
+            activeBackgroundTaskCount = activity.bgCount,
+            permissionMode = activity.permissionMode,
+            isPermissionModeFromSettings = activity.isFromSettings,
+            contextUsage = activity.contextUsage,
+            queuedMessages = activity.queuedMessages,
             awaitingDesktopInput = awaitingDesktop,
             isPendingTurn = pendingTurn,
             artifactCount = artifactCount,
@@ -277,18 +422,25 @@ class ChatViewModel @Inject constructor(
     val overlayState: StateFlow<ChatOverlayState> = combine(
         _overview,
         _isLoadingOverview,
-        _openedArtifact,
-        combine(_permissionQueue, _elicitationQueue, _isSubmittingInteractive) { perms, elicits, busy ->
-            Triple(perms.firstOrNull(), elicits.firstOrNull(), busy)
+        combine(_openedArtifact, _openedSubagent, _lightboxImage) { art, sub, img -> Triple(art, sub, img) },
+        combine(_permissionQueue, _elicitationQueue, _isSubmittingInteractive, _isRollingBack) { perms, elicits, busy, rolling ->
+            Quad(perms, elicits, busy, rolling)
         },
-    ) { overview, loadingOverview, artifact, (perm, elicit, busy) ->
+        _recoveringTimerId,
+    ) { overview, loadingOverview, (artifact, subagent, lightbox), (perms, elicits, busy, rolling), recoveringId ->
         ChatOverlayState(
             overview = overview,
             isLoadingOverview = loadingOverview,
             openedArtifact = artifact,
-            pendingPermission = perm,
-            pendingElicitation = elicit,
+            openedSubagent = subagent,
+            lightboxImage = lightbox,
+            pendingPermission = perms.firstOrNull(),
+            pendingPermissionCount = perms.size,
+            pendingElicitation = elicits.firstOrNull(),
+            pendingElicitationCount = elicits.size,
             isSubmittingInteractive = busy,
+            isRollingBack = rolling,
+            recoveringTimerId = recoveringId,
         )
     }.stateIn(
         scope = viewModelScope,
@@ -296,23 +448,72 @@ class ChatViewModel @Inject constructor(
         initialValue = ChatOverlayState(),
     )
 
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
     init {
-        // Reset all conversation/draft state cleanly on unpair/logout
+        // Reset all conversation/draft state cleanly on unpair/logout OR host profile hotswap
         viewModelScope.launch {
-            var wasPaired = false
+            var lastHostKey: String? = null
             repository.connection.collect { config ->
-                if (config.isPaired) {
-                    wasPaired = true
-                } else if (wasPaired) {
-                    wasPaired = false
+                val currentKey = if (config.isPaired) {
+                    "${config.activeProfileId.orEmpty()}|${config.baseUrl}|${config.deviceId.orEmpty()}"
+                } else {
+                    null
+                }
+                if (lastHostKey != null && currentKey != lastHostKey) {
                     resetAllOnLogout()
                 }
+                lastHostKey = currentKey
             }
         }
 
         viewModelScope.launch {
             repository.liveFrames.collect { frame ->
                 handleLiveFrame(frame)
+            }
+        }
+
+        // Side-effect-free reconciliation of optimistic pending bubbles & streaming handoff
+        viewModelScope.launch {
+            loadedTranscriptFlow.collect { loaded ->
+                if (loaded.isLoading) return@collect
+                val convId = loaded.conversationId
+                val currentPending = _pendingMessages.value.filter {
+                    it.conversationId == convId && it.status == PendingSendStatus.SENDING
+                }
+                if (currentPending.isNotEmpty()) {
+                    val tailUsers = loaded.steps
+                        .asSequence()
+                        .filter { it.role == "user" }
+                        .mapNotNull { it.content?.trim() }
+                        .toList()
+                        .takeLast(6)
+                    val matchedIds = currentPending.mapNotNull { msg ->
+                        val expected = msg.content.trim()
+                        val matched = tailUsers.any { persisted ->
+                            persisted == expected ||
+                                persisted.startsWith(expected) ||
+                                persisted.endsWith(expected) ||
+                                persisted.replace("@[Quote]", "").trim() == expected
+                        }
+                        if (matched) msg.localId else null
+                    }.toHashSet()
+                    if (matchedIds.isNotEmpty()) {
+                        _pendingMessages.update { list -> list.filterNot { it.localId in matchedIds } }
+                    }
+                }
+
+                val maxAssistantIdx = loaded.steps
+                    .asSequence()
+                    .filter { it.role == "assistant" }
+                    .maxOfOrNull { it.stepIndex } ?: -1
+                if (awaitingPersistedHandoff) {
+                    if (maxAssistantIdx > lastPersistedAssistantStepIndex) {
+                        clearStreamingBuffer()
+                    }
+                } else {
+                    lastPersistedAssistantStepIndex = maxAssistantIdx
+                }
             }
         }
     }
@@ -323,14 +524,50 @@ class ChatViewModel @Inject constructor(
             is ServerFrame.ConversationStateFrame -> {
                 if (frame.conversationId == activeId) {
                     _awaitingDesktopInput.value = frame.awaitingDesktopInput
-                    if (frame.runState == RunState.RUNNING) {
+                    val resolvedPhase = frame.activityPhase ?: when {
+                        frame.runState == RunState.RUNNING -> ActivityPhase.FOREGROUND_BUSY
+                        frame.activeBackgroundTaskCount > 0 -> ActivityPhase.BACKGROUND_ONLY
+                        else -> ActivityPhase.IDLE
+                    }
+                    _activityPhase.value = resolvedPhase
+                    _activeBackgroundTaskCount.value = frame.activeBackgroundTaskCount
+                    if (frame.permissionMode != null) {
+                        _sessionPermissionMode.value = frame.permissionMode
+                    }
+                    if (frame.contextUsage != null) {
+                        _contextUsage.value = frame.contextUsage
+                    }
+                    if (resolvedPhase == ActivityPhase.FOREGROUND_BUSY) {
                         clearPendingTurnGrace()
-                    } else if (frame.runState == RunState.IDLE) {
+                    } else {
                         clearPendingTurnGrace()
                         clearStreamingBuffer()
-                        _permissionQueue.value = emptyList()
-                        _elicitationQueue.value = emptyList()
+                        if (resolvedPhase == ActivityPhase.IDLE) {
+                            _permissionQueue.value = emptyList()
+                            _elicitationQueue.value = emptyList()
+                        }
+                        if (inFlightSendCount == 0) {
+                            _isSending.value = false
+                        }
                     }
+                }
+            }
+
+            is ServerFrame.ConversationQueueUpdatedFrame -> {
+                if (frame.conversationId == activeId) {
+                    _queuedMessages.value = frame.items
+                }
+            }
+
+            is ServerFrame.TranscriptResetFrame -> {
+                if (frame.conversationId == activeId) {
+                    clearStreamingBuffer()
+                    _permissionQueue.value = emptyList()
+                    _elicitationQueue.value = emptyList()
+                    lastPersistedAssistantStepIndex = frame.steps
+                        .asSequence()
+                        .filter { it.role == "assistant" }
+                        .maxOfOrNull { it.stepIndex } ?: -1
                 }
             }
 
@@ -342,14 +579,18 @@ class ChatViewModel @Inject constructor(
                         if (!stepText.isNullOrEmpty()) {
                             _pendingMessages.update { list ->
                                 list.filterNot {
+                                    val expected = it.content.trim()
                                     it.conversationId == activeId &&
                                         it.status == PendingSendStatus.SENDING &&
-                                        it.content.trim() == stepText
+                                        (stepText == expected || stepText.startsWith(expected))
                                 }
                             }
                         }
                     } else if (frame.step.role == "assistant") {
                         clearPendingTurnGrace()
+                        frame.step.contextUsage?.let { usage ->
+                            if (usage.usedTokens > 0) _contextUsage.value = usage
+                        }
                         // Keep streamingStep visible until Room emits the persisted step (atomic handoff!)
                         if (_streamingStep.value != null) {
                             awaitingPersistedHandoff = true
@@ -539,8 +780,9 @@ class ChatViewModel @Inject constructor(
     fun openConversation(id: String) {
         val previousId = activeConversationIdFlow.value
         if (previousId == id) {
-            // Already open: just trigger quiet incremental transcript catch-up without resetting UI
+            // Already open: trigger quiet incremental transcript catch-up + live run-state check
             viewModelScope.launch {
+                launch { repository.refreshConversation(id) }
                 repository.refreshTranscript(id)
             }
             return
@@ -554,16 +796,29 @@ class ChatViewModel @Inject constructor(
         openConversationJob?.cancel()
         overviewJob?.cancel()
         artifactJob?.cancel()
+        subagentJob?.cancel()
+        loadOlderJob?.cancel()
         clearPendingTurnGrace()
         clearStreamingBuffer()
 
+        _transcriptWindowLimit.value = INITIAL_TRANSCRIPT_WINDOW
+        _isLoadingOlder.value = false
+        _hasOlderOnBridge.value = false
         activeConversationIdFlow.value = id
         restoreDraft(id)
+        _draftQuotes.value = emptyList()
         _awaitingDesktopInput.value = false
+        _activityPhase.value = ActivityPhase.IDLE
+        _activeBackgroundTaskCount.value = 0
+        _sessionPermissionMode.value = null
+        _contextUsage.value = null
+        _queuedMessages.value = emptyList()
         _permissionQueue.value = emptyList()
         _elicitationQueue.value = emptyList()
         _overview.value = null
         _openedArtifact.value = null
+        _openedSubagent.value = null
+        _lightboxImage.value = null
         _isLoadingOverview.value = false
         lastPersistedAssistantStepIndex = -1
 
@@ -571,9 +826,55 @@ class ChatViewModel @Inject constructor(
             val summary = repository.conversations.first().firstOrNull { it.id == id }
             if (summary != null && activeConversationIdFlow.value == id) {
                 _selectedEngine.value = summary.engine
+                _activityPhase.value = summary.activityPhase ?: if (summary.runState == RunState.RUNNING) {
+                    ActivityPhase.FOREGROUND_BUSY
+                } else if (summary.activeBackgroundTaskCount > 0) {
+                    ActivityPhase.BACKGROUND_ONLY
+                } else {
+                    ActivityPhase.IDLE
+                }
+                _activeBackgroundTaskCount.value = summary.activeBackgroundTaskCount
+                summary.permissionMode?.let { _sessionPermissionMode.value = it }
+                summary.contextUsage?.let { _contextUsage.value = it }
             }
+
+            // When WS is CONNECTED, subscribe pushes fresh conversation.state & queue_updated automatically;
+            // only fire parallel REST metadata/queue fetches when WS is disconnected or summary is missing.
+            val socketLive = repository.socketState.value == SocketState.CONNECTED
+            if (!socketLive || summary == null) {
+                launch {
+                    repository.refreshConversation(id).onSuccess { fresh ->
+                        if (activeConversationIdFlow.value == id) {
+                            _selectedEngine.value = fresh.engine
+                            _activityPhase.value = fresh.activityPhase ?: if (fresh.runState == RunState.RUNNING) {
+                                ActivityPhase.FOREGROUND_BUSY
+                            } else if (fresh.activeBackgroundTaskCount > 0) {
+                                ActivityPhase.BACKGROUND_ONLY
+                            } else {
+                                ActivityPhase.IDLE
+                            }
+                            _activeBackgroundTaskCount.value = fresh.activeBackgroundTaskCount
+                            fresh.permissionMode?.let { _sessionPermissionMode.value = it }
+                            fresh.contextUsage?.let { _contextUsage.value = it }
+                        }
+                    }
+                }
+                launch {
+                    repository.listQueue(id).onSuccess { items ->
+                        if (activeConversationIdFlow.value == id) {
+                            _queuedMessages.value = items
+                        }
+                    }
+                }
+            }
+
             // Sequential: REST catch-up updates step cursor BEFORE WS subscribe so zero duplicate replay occurs
-            repository.refreshTranscript(id).onFailure { err ->
+            repository.refreshTranscript(id).onSuccess { steps ->
+                if (activeConversationIdFlow.value == id && _contextUsage.value == null) {
+                    steps.lastOrNull { it.contextUsage != null && it.contextUsage.usedTokens > 0 }?.contextUsage
+                        ?.let { _contextUsage.value = it }
+                }
+            }.onFailure { err ->
                 if (activeConversationIdFlow.value == id) {
                     _snackbarMessage.value = err.message ?: "Failed to load transcript."
                 }
@@ -584,9 +885,39 @@ class ChatViewModel @Inject constructor(
         }
     }
 
+    fun loadOlderMessages() {
+        val activeId = activeConversationIdFlow.value ?: return
+        if (_isLoadingOlder.value) return
+        loadOlderJob?.cancel()
+        loadOlderJob = viewModelScope.launch {
+            _isLoadingOlder.value = true
+            try {
+                val currentLimit = _transcriptWindowLimit.value
+                val nextLimit = currentLimit + TRANSCRIPT_WINDOW_PAGE_STEP
+                val cachedCount = repository.getCachedStepCount(activeId)
+                val oldestVisibleIdx = transcriptState.value.steps.firstOrNull()?.stepIndex ?: 0
+                if (cachedCount <= currentLimit && oldestVisibleIdx > 0) {
+                    repository.loadOlderTranscriptSteps(
+                        conversationId = activeId,
+                        beforeStepIndex = oldestVisibleIdx,
+                        limit = TRANSCRIPT_WINDOW_PAGE_STEP,
+                    ).onSuccess { hasMore ->
+                        _hasOlderOnBridge.value = hasMore
+                    }
+                }
+                _transcriptWindowLimit.value = nextLimit
+            } finally {
+                _isLoadingOlder.value = false
+            }
+        }
+    }
+
     fun refreshActiveTranscriptIfOpen() {
         val activeId = activeConversationIdFlow.value ?: return
         viewModelScope.launch {
+            if (repository.socketState.value != SocketState.CONNECTED) {
+                launch { repository.refreshConversation(activeId) }
+            }
             repository.refreshTranscript(activeId)
         }
     }
@@ -601,17 +932,27 @@ class ChatViewModel @Inject constructor(
         openConversationJob?.cancel()
         overviewJob?.cancel()
         artifactJob?.cancel()
+        subagentJob?.cancel()
         clearPendingTurnGrace()
         clearStreamingBuffer()
 
         activeConversationIdFlow.value = null
         restoreDraft(NEW_CONVERSATION_DRAFT_KEY)
+        _draftQuotes.value = emptyList()
         _awaitingDesktopInput.value = false
+        _activityPhase.value = ActivityPhase.IDLE
+        _activeBackgroundTaskCount.value = 0
+        _sessionPermissionMode.value = null
+        _contextUsage.value = null
+        _queuedMessages.value = emptyList()
         _permissionQueue.value = emptyList()
         _elicitationQueue.value = emptyList()
         _overview.value = null
         _openedArtifact.value = null
+        _openedSubagent.value = null
+        _lightboxImage.value = null
         _isLoadingOverview.value = false
+        inFlightSendCount = 0
         _isSending.value = false
         lastPersistedAssistantStepIndex = -1
     }
@@ -622,6 +963,38 @@ class ChatViewModel @Inject constructor(
 
     fun updateDraft(text: String) {
         _draft.value = text
+    }
+
+    fun addDraftQuote(text: String) {
+        val cleaned = text.trim()
+        if (cleaned.isEmpty()) return
+        val singleLine = cleaned.replace(Regex("\\s+"), " ")
+        val preview = if (singleLine.length <= 46) singleLine else singleLine.take(45).trimEnd() + "…"
+        _draftQuotes.update { it + StepQuoteInput(preview = preview, text = cleaned) }
+    }
+
+    fun removeDraftQuote(index: Int) {
+        _draftQuotes.update { list ->
+            if (index in list.indices) list.filterIndexed { idx, _ -> idx != index } else list
+        }
+    }
+
+    fun setPermissionMode(mode: PermissionMode) {
+        _sessionPermissionMode.value = mode
+        if (mode == PermissionMode.TURBO) {
+            _permissionQueue.value = emptyList()
+        }
+        val activeId = activeConversationIdFlow.value ?: return
+        if (_selectedEngine.value != EngineKind.ACP) return
+        viewModelScope.launch {
+            repository.setPermissionMode(activeId, mode)
+                .onSuccess {
+                    _snackbarMessage.value = "Permissions set to ${mode.label}."
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to update permission mode."
+                }
+        }
     }
 
     fun attachFromUri(context: Context, uri: Uri) {
@@ -715,6 +1088,8 @@ class ChatViewModel @Inject constructor(
         projectId: String?,
         modelId: String?,
         effort: EffortLevel?,
+        defaultPermissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
+        forceImmediate: Boolean = false,
     ) {
         val currentAttachments = _attachments.value
         if (hasPendingUploads(currentAttachments)) {
@@ -726,13 +1101,58 @@ class ChatViewModel @Inject constructor(
         if (rawPrompt.isEmpty() && uploadIds.isEmpty()) {
             return
         }
+        // Intercept user-initiated /akagi summon slash command
+        if (rawPrompt.equals("/akagi", ignoreCase = true) && uploadIds.isEmpty()) {
+            _draft.value = ""
+            savedDraftsByKey.remove(activeConversationIdFlow.value ?: NEW_CONVERSATION_DRAFT_KEY)
+            summonAkagi(
+                projectId = projectId,
+                modelId = modelId,
+                effort = effort,
+                defaultPermissionMode = defaultPermissionMode,
+            )
+            return
+        }
+        val currentQuotes = _draftQuotes.value
         val prompt = rawPrompt.ifEmpty { "Please inspect the attached file(s)." }
         val targetConversationId = activeConversationIdFlow.value
 
-        // Clear composer immediately & insert optimistic user bubble (<16ms feedback)
+        // If foreground agent work is actively running, 1-tap Send queues into the message card (native Agy 2.0 UX)
+        val shouldQueue = targetConversationId != null &&
+            !forceImmediate &&
+            _activityPhase.value == ActivityPhase.FOREGROUND_BUSY
+
+        // Clear composer immediately (<16ms feedback)
         _draft.value = ""
         _attachments.value = emptyList()
+        _draftQuotes.value = emptyList()
         savedDraftsByKey.remove(targetConversationId ?: NEW_CONVERSATION_DRAFT_KEY)
+
+        if (shouldQueue && targetConversationId != null) {
+            viewModelScope.launch {
+                repository.sendMessage(
+                    conversationId = targetConversationId,
+                    content = prompt,
+                    model = modelId,
+                    effort = effort?.wireValue,
+                    attachmentIds = uploadIds,
+                    deliveryMode = "queue",
+                    quotes = currentQuotes,
+                ).onSuccess { res ->
+                    res.queuedItem?.let { item ->
+                        _queuedMessages.update { list ->
+                            if (list.any { it.id == item.id }) list else list + item
+                        }
+                    }
+                }.onFailure { err ->
+                    _draft.value = prompt
+                    _attachments.value = currentAttachments
+                    _draftQuotes.value = currentQuotes
+                    _snackbarMessage.value = err.message ?: "Failed to queue message."
+                }
+            }
+            return
+        }
 
         val pendingLocalId = UUID.randomUUID().toString()
         val optimistic = PendingUserMessage(
@@ -747,7 +1167,250 @@ class ChatViewModel @Inject constructor(
             status = PendingSendStatus.SENDING,
         )
         _pendingMessages.update { it + optimistic }
-        dispatchPendingMessage(optimistic)
+        val effectivePermMode = _sessionPermissionMode.value ?: defaultPermissionMode
+        dispatchPendingMessage(
+            message = optimistic,
+            quotes = currentQuotes,
+            permissionMode = effectivePermMode,
+        )
+    }
+
+    fun sendDelayedPrompt(
+        projectId: String?,
+        modelId: String?,
+        effort: EffortLevel?,
+        delaySeconds: Int,
+    ) {
+        val currentAttachments = _attachments.value
+        if (hasPendingUploads(currentAttachments)) {
+            _snackbarMessage.value = "Please wait for attachments to finish uploading."
+            return
+        }
+        val uploadIds = readyUploadIds(currentAttachments)
+        val rawPrompt = _draft.value.trim()
+        if (rawPrompt.isEmpty() && uploadIds.isEmpty()) {
+            return
+        }
+        val activeId = activeConversationIdFlow.value
+        if (activeId == null) {
+            _snackbarMessage.value = "Start a conversation first to schedule a delayed message."
+            return
+        }
+        val currentQuotes = _draftQuotes.value
+        val prompt = rawPrompt.ifEmpty { "Please inspect the attached file(s)." }
+
+        _draft.value = ""
+        _attachments.value = emptyList()
+        _draftQuotes.value = emptyList()
+        savedDraftsByKey.remove(activeId)
+
+        viewModelScope.launch {
+            repository.sendMessage(
+                conversationId = activeId,
+                content = prompt,
+                model = modelId,
+                effort = effort?.wireValue,
+                attachmentIds = uploadIds,
+                deliveryMode = "delayed",
+                delaySeconds = delaySeconds.coerceIn(5, 86_400),
+                quotes = currentQuotes,
+            ).onSuccess { res ->
+                res.queuedItem?.let { item ->
+                    _queuedMessages.update { list ->
+                        if (list.any { it.id == item.id }) list else list + item
+                    }
+                }
+            }.onFailure { err ->
+                _draft.value = prompt
+                _attachments.value = currentAttachments
+                _draftQuotes.value = currentQuotes
+                _snackbarMessage.value = err.message ?: "Failed to schedule delayed message."
+            }
+        }
+    }
+
+    fun sendQueuedNow(itemId: String) {
+        val activeId = activeConversationIdFlow.value ?: return
+        viewModelScope.launch {
+            repository.sendQueuedNow(activeId, itemId)
+                .onSuccess {
+                    _queuedMessages.update { list -> list.filterNot { it.id == itemId } }
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to send queued message."
+                }
+        }
+    }
+
+    fun editQueuedToComposer(item: QueuedMessageItem) {
+        val activeId = activeConversationIdFlow.value ?: return
+        viewModelScope.launch {
+            repository.cancelQueuedItem(activeId, item.id)
+                .onSuccess {
+                    _queuedMessages.update { list -> list.filterNot { it.id == item.id } }
+                    _draft.value = if (_draft.value.isBlank()) item.content else "${_draft.value}\n${item.content}"
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to edit queued message."
+                }
+        }
+    }
+
+    fun cancelQueuedItem(itemId: String) {
+        val activeId = activeConversationIdFlow.value ?: return
+        viewModelScope.launch {
+            repository.cancelQueuedItem(activeId, itemId)
+                .onSuccess {
+                    _queuedMessages.update { list -> list.filterNot { it.id == itemId } }
+                }
+                .onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to cancel queued message."
+                }
+        }
+    }
+
+    fun rollbackToStep(targetStepIndex: Int, restoreToComposer: Boolean = true) {
+        val activeId = activeConversationIdFlow.value ?: return
+        if (_isRollingBack.value) return
+        _isRollingBack.value = true
+        viewModelScope.launch {
+            try {
+                repository.rollbackToStep(activeId, targetStepIndex)
+                    .onSuccess { res ->
+                        clearStreamingBuffer()
+                        _permissionQueue.value = emptyList()
+                        _elicitationQueue.value = emptyList()
+                        _queuedMessages.value = emptyList()
+                        _activityPhase.value = ActivityPhase.IDLE
+                        _activeBackgroundTaskCount.value = 0
+                        if (restoreToComposer && !res.restoredText.isNullOrBlank()) {
+                            _draft.value = res.restoredText
+                        }
+                        _snackbarMessage.value = if (restoreToComposer) {
+                            "Rolled back — edit and resend when ready."
+                        } else {
+                            "Conversation rolled back."
+                        }
+                    }
+                    .onFailure { err ->
+                        _snackbarMessage.value = err.message ?: "Unable to roll back message."
+                    }
+            } finally {
+                _isRollingBack.value = false
+            }
+        }
+    }
+
+    suspend fun loadConversationMediaBitmap(
+        conversationId: String,
+        mediaId: String,
+    ): Bitmap? {
+        val key = "$conversationId|$mediaId"
+        mediaThumbnailCache.get(key)?.let { return it }
+        val result = repository.getConversationMediaBytes(conversationId, mediaId).getOrNull() ?: return null
+        val bmp = withContext(Dispatchers.Default) { decodeThumbnailBitmap(result.second, maxEdge = 640) }
+        if (bmp != null) {
+            mediaThumbnailCache.put(key, bmp)
+        }
+        return bmp
+    }
+
+    fun openAttachmentLightbox(
+        conversationId: String,
+        attachment: StepAttachment,
+    ) {
+        lightboxJob?.cancel()
+        _lightboxImage.value = LightboxImageUi(
+            title = attachment.fileName,
+            subtitle = attachment.mimeType,
+            mimeType = attachment.mimeType,
+            isLoading = true,
+        )
+        lightboxJob = viewModelScope.launch {
+            repository.getConversationMediaBytes(conversationId, attachment.mediaId)
+                .onSuccess { (mime, bytes) ->
+                    val bmp = withContext(Dispatchers.Default) { decodePreviewBitmap(bytes) }
+                    _lightboxImage.value = LightboxImageUi(
+                        title = attachment.fileName,
+                        subtitle = mime,
+                        mimeType = mime,
+                        bitmap = bmp,
+                        rawBytes = bytes,
+                        isLoading = false,
+                        error = if (bmp == null) "Unable to decode image." else null,
+                    )
+                }
+                .onFailure { err ->
+                    _lightboxImage.value = LightboxImageUi(
+                        title = attachment.fileName,
+                        subtitle = attachment.mimeType,
+                        mimeType = attachment.mimeType,
+                        isLoading = false,
+                        error = err.message ?: "Failed to load image.",
+                    )
+                }
+        }
+    }
+
+    fun openLocalImageLightbox(context: Context, uriString: String, fileName: String) {
+        lightboxJob?.cancel()
+        val appContext = context.applicationContext
+        _lightboxImage.value = LightboxImageUi(title = fileName, isLoading = true)
+        lightboxJob = viewModelScope.launch {
+            val loaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bytes = appContext.contentResolver.openInputStream(Uri.parse(uriString))?.use { it.readBytes() }
+                    bytes
+                }.getOrNull()
+            }
+            val bmp = loaded?.let { withContext(Dispatchers.Default) { decodePreviewBitmap(it) } }
+            _lightboxImage.value = LightboxImageUi(
+                title = fileName,
+                bitmap = bmp,
+                rawBytes = loaded,
+                isLoading = false,
+                error = if (bmp == null) "Unable to open local preview." else null,
+            )
+        }
+    }
+
+    fun openProjectImageLightbox(projectId: String, relativePath: String) {
+        lightboxJob?.cancel()
+        val fileName = relativePath.substringAfterLast('/').ifBlank { relativePath }
+        _lightboxImage.value = LightboxImageUi(
+            title = fileName,
+            subtitle = relativePath,
+            isLoading = true,
+        )
+        lightboxJob = viewModelScope.launch {
+            repository.getProjectFileRawBytes(projectId, relativePath)
+                .onSuccess { (mime, bytes) ->
+                    val bmp = withContext(Dispatchers.Default) { decodePreviewBitmap(bytes) }
+                    _lightboxImage.value = LightboxImageUi(
+                        title = fileName,
+                        subtitle = relativePath,
+                        mimeType = mime,
+                        bitmap = bmp,
+                        rawBytes = bytes,
+                        isLoading = false,
+                        error = if (bmp == null) "Unable to decode image ($mime)." else null,
+                    )
+                }
+                .onFailure { err ->
+                    _lightboxImage.value = LightboxImageUi(
+                        title = fileName,
+                        subtitle = relativePath,
+                        isLoading = false,
+                        error = err.message ?: "Failed to load image.",
+                    )
+                }
+        }
+    }
+
+    fun closeLightbox() {
+        lightboxJob?.cancel()
+        lightboxJob = null
+        _lightboxImage.value = null
     }
 
     fun retryPendingMessage(localId: String) {
@@ -774,9 +1437,14 @@ class ChatViewModel @Inject constructor(
         _pendingMessages.update { list -> list.filterNot { it.localId == localId } }
     }
 
-    private fun dispatchPendingMessage(message: PendingUserMessage) {
+    private fun dispatchPendingMessage(
+        message: PendingUserMessage,
+        quotes: List<StepQuoteInput> = emptyList(),
+        permissionMode: PermissionMode? = null,
+    ) {
         val uploadIds = readyUploadIds(message.attachments)
         viewModelScope.launch {
+            inFlightSendCount += 1
             _isSending.value = true
             try {
                 val activeId = message.conversationId
@@ -789,8 +1457,10 @@ class ChatViewModel @Inject constructor(
                         projectId = effectiveProjectId,
                         model = message.modelId,
                         effort = message.effort?.wireValue,
+                        permissionMode = if (_selectedEngine.value == EngineKind.ACP) permissionMode else null,
                         prompt = message.content,
                         attachmentIds = uploadIds,
+                        quotes = quotes,
                     ).onSuccess { created ->
                         // Re-bind optimistic bubble to the newly created conversation ID
                         _pendingMessages.update { list ->
@@ -807,6 +1477,8 @@ class ChatViewModel @Inject constructor(
                         }
                         if (created.engine == EngineKind.LIVE_AGY2) {
                             startPendingTurnGrace()
+                        } else {
+                            created.permissionMode?.let { _sessionPermissionMode.value = it }
                         }
                         repository.refreshTranscript(created.id)
                         repository.watchConversation(created.id)
@@ -823,11 +1495,16 @@ class ChatViewModel @Inject constructor(
                         model = message.modelId,
                         effort = message.effort?.wireValue,
                         attachmentIds = uploadIds,
+                        deliveryMode = "immediate",
+                        quotes = quotes,
                     ).onSuccess {
                         if (_selectedEngine.value == EngineKind.LIVE_AGY2) {
                             startPendingTurnGrace()
                         }
-                        repository.refreshTranscript(activeId)
+                        // When WS is CONNECTED, transcript.step streams directly; skip redundant REST round-trip
+                        if (repository.socketState.value != SocketState.CONNECTED) {
+                            repository.refreshTranscript(activeId)
+                        }
                     }.onFailure { err ->
                         markPendingFailed(
                             message.localId,
@@ -836,7 +1513,8 @@ class ChatViewModel @Inject constructor(
                     }
                 }
             } finally {
-                _isSending.value = _pendingMessages.value.any { it.status == PendingSendStatus.SENDING }
+                inFlightSendCount = (inFlightSendCount - 1).coerceAtLeast(0)
+                _isSending.value = inFlightSendCount > 0
             }
         }
     }
@@ -1014,6 +1692,135 @@ class ChatViewModel @Inject constructor(
         _openedArtifact.value = null
     }
 
+    fun openSubagent(subagent: SubagentItem) {
+        val parentId = activeConversationIdFlow.value ?: return
+        val subId = subagent.conversationId?.takeIf { it.isNotBlank() } ?: return
+        subagentJob?.cancel()
+        _openedSubagent.value = OpenedSubagentUi(
+            conversationId = subId,
+            role = subagent.role,
+            typeName = subagent.typeName,
+            status = subagent.status,
+            isLoading = true,
+        )
+        subagentJob = viewModelScope.launch {
+            repository.getSubagentDetail(parentId, subId)
+                .onSuccess { detail ->
+                    if (activeConversationIdFlow.value != parentId) return@onSuccess
+                    _openedSubagent.value = OpenedSubagentUi(
+                        conversationId = subId,
+                        role = detail.role,
+                        typeName = detail.typeName ?: subagent.typeName,
+                        status = detail.status,
+                        detail = detail,
+                        isLoading = false,
+                    )
+                }
+                .onFailure { err ->
+                    if (activeConversationIdFlow.value != parentId) return@onFailure
+                    _openedSubagent.value = OpenedSubagentUi(
+                        conversationId = subId,
+                        role = subagent.role,
+                        typeName = subagent.typeName,
+                        status = subagent.status,
+                        isLoading = false,
+                        error = err.message ?: "Failed to load subagent activity.",
+                    )
+                }
+        }
+    }
+
+    fun refreshOpenedSubagent() {
+        val current = _openedSubagent.value ?: return
+        openSubagent(
+            SubagentItem(
+                id = current.conversationId,
+                role = current.role,
+                typeName = current.typeName,
+                status = current.status,
+                conversationId = current.conversationId,
+            ),
+        )
+    }
+
+    fun closeSubagent() {
+        subagentJob?.cancel()
+        subagentJob = null
+        _openedSubagent.value = null
+    }
+
+    fun summonAkagi(
+        projectId: String? = null,
+        modelId: String? = null,
+        effort: EffortLevel? = null,
+        defaultPermissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
+        roomName: String? = null,
+    ) {
+        val activeId = activeConversationIdFlow.value
+        if (activeId != null && _selectedEngine.value != EngineKind.ACP) {
+            _snackbarMessage.value =
+                "Summon Akagi works in Interactive ACP rooms. Start a new ACP chat to summon her."
+            return
+        }
+        viewModelScope.launch {
+            if (activeId != null) {
+                repository.summonAkagi(roomId = activeId, name = roomName)
+                    .onSuccess {
+                        _snackbarMessage.value = "Summoned Akagi into this room (heartbeat unchanged)."
+                        repository.refreshTranscript(activeId)
+                    }
+                    .onFailure { err ->
+                        _snackbarMessage.value = err.message ?: "Failed to summon Akagi."
+                    }
+            } else {
+                _selectedEngine.value = EngineKind.ACP
+                val effectiveProjectId = projectId?.takeIf {
+                    it.isNotBlank() && it != AppViewModel.UNASSIGNED_PROJECT_ID
+                }
+                repository.createConversation(
+                    engine = EngineKind.ACP,
+                    projectId = effectiveProjectId,
+                    title = roomName ?: "Akagi Room",
+                    model = modelId,
+                    effort = effort?.wireValue,
+                    permissionMode = _sessionPermissionMode.value ?: defaultPermissionMode,
+                ).onSuccess { created ->
+                    activeConversationIdFlow.value = created.id
+                    repository.watchConversation(created.id)
+                    repository.summonAkagi(roomId = created.id, name = roomName ?: created.title)
+                        .onSuccess {
+                            _snackbarMessage.value = "Created ACP room & summoned Akagi (heartbeat unchanged)."
+                            repository.refreshTranscript(created.id)
+                        }
+                        .onFailure { err ->
+                            _snackbarMessage.value = err.message ?: "Room created, but summon failed."
+                        }
+                }.onFailure { err ->
+                    _snackbarMessage.value = err.message ?: "Failed to create Interactive ACP room."
+                }
+            }
+        }
+    }
+
+    fun recoverTimer(timerId: String) {
+        if (_recoveringTimerId.value != null) return
+        viewModelScope.launch {
+            _recoveringTimerId.value = timerId
+            try {
+                akagiTimerEngine.recoverTimer(timerId)
+                    .onSuccess { msg ->
+                        _snackbarMessage.value = msg
+                        refreshOverview()
+                    }
+                    .onFailure { err ->
+                        _snackbarMessage.value = err.message ?: "Unable to recover timer."
+                    }
+            } finally {
+                _recoveringTimerId.value = null
+            }
+        }
+    }
+
     fun showMessage(message: String) {
         _snackbarMessage.value = message
     }
@@ -1026,25 +1833,42 @@ class ChatViewModel @Inject constructor(
         openConversationJob?.cancel()
         overviewJob?.cancel()
         artifactJob?.cancel()
+        subagentJob?.cancel()
+        lightboxJob?.cancel()
+        loadOlderJob?.cancel()
         clearPendingTurnGrace()
         clearStreamingBuffer()
         uploadJobsByLocalId.values.forEach { it.cancel() }
         uploadJobsByLocalId.clear()
         savedDraftsByKey.clear()
+        mediaThumbnailCache.evictAll()
 
+        _transcriptWindowLimit.value = INITIAL_TRANSCRIPT_WINDOW
+        _isLoadingOlder.value = false
+        _hasOlderOnBridge.value = false
         activeConversationIdFlow.value = null
         _selectedEngine.value = EngineKind.LIVE_AGY2
+        _activityPhase.value = ActivityPhase.IDLE
+        _activeBackgroundTaskCount.value = 0
+        _sessionPermissionMode.value = null
+        _contextUsage.value = null
+        _queuedMessages.value = emptyList()
         _draft.value = ""
         _attachments.value = emptyList()
+        _draftQuotes.value = emptyList()
         _pendingMessages.value = emptyList()
+        inFlightSendCount = 0
         _isSending.value = false
         _awaitingDesktopInput.value = false
         _overview.value = null
         _openedArtifact.value = null
+        _openedSubagent.value = null
+        _lightboxImage.value = null
         _isLoadingOverview.value = false
         _permissionQueue.value = emptyList()
         _elicitationQueue.value = emptyList()
         _isSubmittingInteractive.value = false
+        _isRollingBack.value = false
         _snackbarMessage.value = null
     }
 
@@ -1052,6 +1876,23 @@ class ChatViewModel @Inject constructor(
         activeConversationIdFlow.value?.let { repository.unwatchConversation(it) }
         super.onCleared()
     }
+
+    private fun decodeThumbnailBitmap(bytes: ByteArray, maxEdge: Int): Bitmap? = runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        var sample = 1
+        var longest = maxOf(bounds.outWidth, bounds.outHeight)
+        while (longest / 2 >= maxEdge) {
+            sample *= 2
+            longest /= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample
+            inPreferredConfig = Bitmap.Config.RGB_565
+        }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+    }.getOrNull()
 
     private fun decodePreviewBitmap(bytes: ByteArray): Bitmap? = runCatching {
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
@@ -1095,8 +1936,10 @@ class ChatViewModel @Inject constructor(
 
     private companion object {
         const val STREAMING_STEP_INDEX = Int.MAX_VALUE
-        const val STREAM_FLUSH_INTERVAL_MS = 33L
+        const val STREAM_FLUSH_INTERVAL_MS = 16L
         const val PENDING_TURN_GRACE_MS = 4_000L
+        const val INITIAL_TRANSCRIPT_WINDOW = 80
+        const val TRANSCRIPT_WINDOW_PAGE_STEP = 80
         const val NEW_CONVERSATION_DRAFT_KEY = "__new__"
         val IMAGE_EXTENSIONS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
         val TEXT_EXTENSIONS = setOf(

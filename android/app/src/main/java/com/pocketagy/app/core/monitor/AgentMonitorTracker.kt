@@ -1,5 +1,6 @@
 package com.pocketagy.app.core.monitor
 
+import com.pocketagy.app.core.model.ActivityPhase
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.ServerFrame
@@ -38,9 +39,17 @@ class AgentMonitorTracker {
 
     private data class TrackedState(
         val runState: RunState,
+        val activityPhase: ActivityPhase? = null,
+        val activeBackgroundTaskCount: Int = 0,
         val title: String,
         val awaitingDesktopInput: Boolean = false,
-    )
+    ) {
+        val isActive: Boolean
+            get() = runState == RunState.RUNNING ||
+                runState == RunState.CANCELLING ||
+                activityPhase == ActivityPhase.BACKGROUND_ONLY ||
+                activeBackgroundTaskCount > 0
+    }
 
     private var seeded: Boolean = false
     private val tracked = mutableMapOf<String, TrackedState>()
@@ -67,6 +76,8 @@ class AgentMonitorTracker {
 
             tracked[convo.id] = TrackedState(
                 runState = convo.runState,
+                activityPhase = convo.activityPhase,
+                activeBackgroundTaskCount = convo.activeBackgroundTaskCount,
                 title = resolvedTitle,
                 awaitingDesktopInput = if (convo.runState == RunState.IDLE) {
                     false
@@ -126,6 +137,8 @@ class AgentMonitorTracker {
 
         tracked[frame.conversationId] = TrackedState(
             runState = frame.runState,
+            activityPhase = frame.activityPhase ?: previous?.activityPhase,
+            activeBackgroundTaskCount = frame.activeBackgroundTaskCount,
             title = resolvedTitle,
             awaitingDesktopInput = frame.awaitingDesktopInput && frame.runState != RunState.IDLE,
         )
@@ -155,8 +168,8 @@ class AgentMonitorTracker {
     }
 
     fun activeRunningCount(): Int =
-        tracked.values.count { it.runState == RunState.RUNNING }
+        tracked.values.count { it.isActive }
 
     fun activeRunningTitles(): List<String> =
-        tracked.values.filter { it.runState == RunState.RUNNING }.map { it.title }
+        tracked.values.filter { it.isActive }.map { it.title }
 }

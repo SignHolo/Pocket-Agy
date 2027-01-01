@@ -6,17 +6,36 @@ import type {
   AcpElicitationQuestion,
   AcpEngine,
 } from "../engines/acp/index.js";
+import { extractBackgroundTasksFromSteps } from "../engines/liveAgy2/artifactReader.js";
 import type { LiveAgy2Engine } from "../engines/liveAgy2/index.js";
 import {
   assertSafeConversationId,
   detectAwaitingDesktopInput,
+  extractLatestContextUsage,
   TranscriptStore,
   TranscriptWatcher,
+  type ContextUsage,
   type ToolCallItem,
   type TranscriptStep,
 } from "../engines/liveAgy2/transcriptReader.js";
-import type { ConversationSummary, RunState } from "../engines/types.js";
+import type {
+  ActivityPhase,
+  ConversationSummary,
+  PermissionMode,
+  QueuedMessageItem,
+  RunState,
+} from "../engines/types.js";
 import type { AgyCliService, QuotaSnapshot } from "../services/agyCliService.js";
+import type {
+  AkagiPulseOp,
+  AkagiPulseService,
+  AkagiTimerInterruptedEvent,
+} from "../services/akagiPulseService.js";
+import type {
+  AkagiRoomsService,
+  AkagiRoomsSnapshot,
+} from "../services/akagiRoomsService.js";
+import type { MessageQueueService } from "../services/messageQueueService.js";
 import type { ProjectPrefsStore } from "../services/projectPrefsStore.js";
 import {
   applyProjectPreferences,
@@ -31,9 +50,10 @@ const DEFAULT_ACTIVE_WATCH_POLL_MS = 350;
 const DEFAULT_IDLE_WATCH_POLL_MS = 2_000;
 const ACTIVE_BOOST_WINDOW_MS = 12_000;
 const MAX_RING_BUFFER_SIZE = 512;
-const ACP_DELTA_COALESCE_MS = 35;
-const HEARTBEAT_INTERVAL_MS = 25_000;
-const QUOTA_BROADCAST_INTERVAL_MS = 60_000;
+const ACP_DELTA_COALESCE_MS = 18;
+const HEARTBEAT_INTERVAL_MS = 45_000;
+const QUOTA_BROADCAST_INTERVAL_MS = 300_000;
+const DEFAULT_CHANNEL_IDLE_GRACE_MS = 180_000;
 const MAX_BUFFERED_AMOUNT_BYTES = 4 * 1024 * 1024;
 
 export interface StreamSocket {
@@ -58,9 +78,13 @@ export interface StreamHubOptions {
   readonly liveEngine?: LiveAgy2Engine | undefined;
   readonly acpEngine?: AcpEngine | undefined;
   readonly agyCli?: AgyCliService | undefined;
+  readonly messageQueue?: MessageQueueService | undefined;
+  readonly akagiPulse?: AkagiPulseService | undefined;
+  readonly akagiRooms?: AkagiRoomsService | undefined;
   readonly transcriptStore?: TranscriptStore | undefined;
   readonly pollIntervalMs?: number | undefined;
   readonly acpCoalesceMs?: number | undefined;
+  readonly channelIdleGraceMs?: number | undefined;
 }
 
 const clientSubscribeSchema = z
@@ -114,13 +138,30 @@ type SequencedConversationFrame =
       step: TranscriptStep;
     }
   | {
+      type: "transcript.reset";
+      seq: number;
+      conversationId: string;
+      steps: readonly TranscriptStep[];
+      latestStepIndex: number;
+    }
+  | {
       type: "conversation.state";
       seq: number;
       conversationId: string;
       runState: RunState;
+      activityPhase?: ActivityPhase | undefined;
+      activeBackgroundTaskCount?: number | undefined;
+      permissionMode?: PermissionMode | null | undefined;
+      contextUsage?: ContextUsage | null | undefined;
       title: string | null;
       awaitingDesktopInput: boolean;
       updatedAt: string;
+    }
+  | {
+      type: "conversation.queue_updated";
+      seq: number;
+      conversationId: string;
+      items: readonly QueuedMessageItem[];
     }
   | {
       type: "acp.delta";
@@ -175,6 +216,7 @@ type ServerFrame =
   | {
       type: "pong";
       ts: number;
+      serverTs: number;
     }
   | {
       type: "subscribe.ack";
@@ -199,6 +241,26 @@ type ServerFrame =
       quota: QuotaSnapshot;
     }
   | {
+      type: "akagi.pulse_ops";
+      ops: readonly AkagiPulseOp[];
+    }
+  | {
+      type: "akagi.timers_refresh_requested";
+      requestId: string;
+    }
+  | {
+      type: "akagi.rooms_updated";
+      snapshot: AkagiRoomsSnapshot;
+    }
+  | {
+      type: "akagi.timer_interrupted";
+      timerId: string;
+      deliveryKey: string;
+      reason: string;
+      resetAt: string | null;
+      message: string | null;
+    }
+  | {
       type: "error";
       code: string;
       message: string;
@@ -218,9 +280,15 @@ interface ConversationChannel {
   readonly ringBuffer: SequencedConversationFrame[];
   watcher: TranscriptWatcher | null;
   stateTimer: NodeJS.Timeout | null;
+  stepStateFollowUpTimer: NodeJS.Timeout | null;
+  idleGraceTimer: NodeJS.Timeout | null;
   statePollInFlight: boolean;
   lastStateKey: string | null;
   lastRunState: RunState;
+  lastActivityPhase: ActivityPhase;
+  lastActiveBackgroundTaskCount: number;
+  lastPermissionMode: PermissionMode | null;
+  lastContextUsage: ContextUsage | null;
   lastTitle: string | null;
   lastUpdatedAt: string;
   lastAwaitingDesktopInput: boolean;
@@ -280,9 +348,13 @@ export class StreamHub {
   private readonly liveEngine: LiveAgy2Engine | undefined;
   private readonly acpEngine: AcpEngine | undefined;
   private readonly agyCli: AgyCliService | undefined;
+  private readonly messageQueue: MessageQueueService | undefined;
+  private readonly akagiPulse: AkagiPulseService | undefined;
+  private readonly akagiRooms: AkagiRoomsService | undefined;
   private readonly transcriptStore: TranscriptStore;
   private readonly customPollIntervalMs: number | undefined;
   private readonly acpCoalesceMs: number;
+  private readonly channelIdleGraceMs: number;
 
   private readonly connections = new Set<ConnectionState>();
   private readonly channels = new Map<string, ConversationChannel>();
@@ -293,6 +365,11 @@ export class StreamHub {
   private unsubscribeAcpEvents: (() => void) | null = null;
   private unsubscribeAcpDelta: (() => void) | null = null;
   private unsubscribeLiveDelta: (() => void) | null = null;
+  private unsubscribeQueueUpdates: (() => void) | null = null;
+  private unsubscribePulseOps: (() => void) | null = null;
+  private unsubscribePulseRefresh: (() => void) | null = null;
+  private unsubscribeTimerInterrupted: (() => void) | null = null;
+  private unsubscribeRoomsUpdated: (() => void) | null = null;
   private heartbeatTimer: NodeJS.Timeout | null = null;
   private quotaTimer: NodeJS.Timeout | null = null;
   private projectsWatcher: fsSync.FSWatcher | null = null;
@@ -308,9 +385,14 @@ export class StreamHub {
     this.liveEngine = options.liveEngine;
     this.acpEngine = options.acpEngine;
     this.agyCli = options.agyCli;
+    this.messageQueue = options.messageQueue;
+    this.akagiPulse = options.akagiPulse;
+    this.akagiRooms = options.akagiRooms;
     this.transcriptStore = options.transcriptStore ?? new TranscriptStore();
     this.customPollIntervalMs = options.pollIntervalMs;
     this.acpCoalesceMs = options.acpCoalesceMs ?? ACP_DELTA_COALESCE_MS;
+    this.channelIdleGraceMs =
+      options.channelIdleGraceMs ?? DEFAULT_CHANNEL_IDLE_GRACE_MS;
 
     if (this.acpEngine) {
       this.unsubscribeAcpEvents = this.acpEngine.onEvent((event) => {
@@ -324,6 +406,47 @@ export class StreamHub {
     if (this.liveEngine) {
       this.unsubscribeLiveDelta = this.liveEngine.onConversationsDelta((delta) => {
         this.broadcastConversationsDelta(delta.upserted, delta.deletedIds);
+      });
+    }
+
+    if (this.messageQueue) {
+      this.unsubscribeQueueUpdates = this.messageQueue.onQueueUpdated(
+        (conversationId, items) => {
+          const channel = this.channels.get(conversationId);
+          if (!channel || channel.stopped) {
+            return;
+          }
+          if (items.length > 0 && !channel.stateTimer && this.liveEngine?.isReady()) {
+            this.rescheduleStateTimer(channel);
+          }
+          this.emitConversationFrame(channel, {
+            type: "conversation.queue_updated",
+            seq: this.nextChannelSeq(channel),
+            conversationId,
+            items,
+          });
+        },
+      );
+    }
+
+    if (this.akagiPulse) {
+      this.unsubscribePulseOps = this.akagiPulse.onPulseOps((ops) => {
+        this.broadcastAkagiPulseOps(ops);
+      });
+      this.unsubscribePulseRefresh = this.akagiPulse.onRefreshRequested((requestId) => {
+        this.broadcastGlobalFrame({
+          type: "akagi.timers_refresh_requested",
+          requestId,
+        });
+      });
+      this.unsubscribeTimerInterrupted = this.akagiPulse.onTimerInterrupted((ev) => {
+        this.broadcastAkagiTimerInterrupted(ev);
+      });
+    }
+
+    if (this.akagiRooms) {
+      this.unsubscribeRoomsUpdated = this.akagiRooms.onRoomsUpdated((snapshot) => {
+        this.broadcastAkagiRoomsUpdated(snapshot);
       });
     }
 
@@ -422,17 +545,18 @@ export class StreamHub {
 
     if (channel.lastRunState !== "RUN_STATE_RUNNING") {
       channel.lastRunState = "RUN_STATE_RUNNING";
+      channel.lastActivityPhase = "foreground_busy";
       channel.lastUpdatedAt = new Date(nowMs).toISOString();
-      channel.lastStateKey = JSON.stringify([
-        channel.lastRunState,
-        channel.lastTitle,
-        channel.lastAwaitingDesktopInput,
-      ]);
+      channel.lastStateKey = this.computeChannelStateKey(channel);
       this.emitConversationFrame(channel, {
         type: "conversation.state",
         seq: this.nextChannelSeq(channel),
         conversationId,
         runState: "RUN_STATE_RUNNING",
+        activityPhase: channel.lastActivityPhase,
+        activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+        permissionMode: channel.lastPermissionMode,
+        contextUsage: channel.lastContextUsage,
         title: channel.lastTitle,
         awaitingDesktopInput: channel.lastAwaitingDesktopInput,
         updatedAt: channel.lastUpdatedAt,
@@ -452,13 +576,67 @@ export class StreamHub {
     }
   }
 
-  public broadcastProjects(projects: readonly ProjectItem[]): void {
-    const frame: ServerFrame = { type: "projects.updated", projects };
+  public hasAnyConnectedClient(): boolean {
     for (const conn of this.connections) {
-      if (!conn.closed && conn.globalSubscribed) {
-        this.sendFrame(conn, frame);
+      if (
+        !conn.closed &&
+        (conn.socket.readyState === undefined || conn.socket.readyState === WS_OPEN_STATE)
+      ) {
+        return true;
       }
     }
+    return false;
+  }
+
+  public hasConnectedGlobalClient(): boolean {
+    for (const conn of this.connections) {
+      if (
+        !conn.closed &&
+        conn.globalSubscribed &&
+        (conn.socket.readyState === undefined || conn.socket.readyState === WS_OPEN_STATE)
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  public broadcastAkagiPulseOps(ops: readonly AkagiPulseOp[]): void {
+    if (ops.length === 0) {
+      return;
+    }
+    this.broadcastGlobalFrame({ type: "akagi.pulse_ops", ops });
+  }
+
+  public broadcastAkagiRoomsUpdated(snapshot: AkagiRoomsSnapshot): void {
+    this.broadcastGlobalFrame({ type: "akagi.rooms_updated", snapshot });
+  }
+
+  public broadcastAkagiTimerInterrupted(event: AkagiTimerInterruptedEvent): void {
+    this.broadcastGlobalFrame({
+      type: "akagi.timer_interrupted",
+      timerId: event.timerId,
+      deliveryKey: event.deliveryKey,
+      reason: event.reason,
+      resetAt: event.resetAt,
+      message: event.message,
+    });
+  }
+
+  private broadcastGlobalFrame(frame: ServerFrame): void {
+    let serialized: string | null = null;
+    for (const conn of this.connections) {
+      if (!conn.closed && conn.globalSubscribed) {
+        if (serialized === null) {
+          serialized = JSON.stringify(frame);
+        }
+        this.sendSerializedFrame(conn, serialized);
+      }
+    }
+  }
+
+  public broadcastProjects(projects: readonly ProjectItem[]): void {
+    this.broadcastGlobalFrame({ type: "projects.updated", projects });
   }
 
   public broadcastConversationsDelta(
@@ -469,17 +647,12 @@ export class StreamHub {
       return;
     }
     this.globalRevision += 1;
-    const frame: ServerFrame = {
+    this.broadcastGlobalFrame({
       type: "conversations.delta",
       upserted,
       deletedIds,
       revision: this.globalRevision,
-    };
-    for (const conn of this.connections) {
-      if (!conn.closed && conn.globalSubscribed) {
-        this.sendFrame(conn, frame);
-      }
-    }
+    });
   }
 
   public closeAll(): void {
@@ -490,6 +663,16 @@ export class StreamHub {
     this.unsubscribeAcpDelta = null;
     this.unsubscribeLiveDelta?.();
     this.unsubscribeLiveDelta = null;
+    this.unsubscribeQueueUpdates?.();
+    this.unsubscribeQueueUpdates = null;
+    this.unsubscribePulseOps?.();
+    this.unsubscribePulseOps = null;
+    this.unsubscribePulseRefresh?.();
+    this.unsubscribePulseRefresh = null;
+    this.unsubscribeTimerInterrupted?.();
+    this.unsubscribeTimerInterrupted = null;
+    this.unsubscribeRoomsUpdated?.();
+    this.unsubscribeRoomsUpdated = null;
 
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer);
@@ -580,19 +763,87 @@ export class StreamHub {
     }
   }
 
+  private computeChannelStateKey(channel: ConversationChannel): string {
+    return JSON.stringify([
+      channel.lastRunState,
+      channel.lastActivityPhase,
+      channel.lastActiveBackgroundTaskCount,
+      channel.lastContextUsage?.usedTokens ?? 0,
+      channel.lastTitle,
+      channel.lastAwaitingDesktopInput,
+    ]);
+  }
+
+  private shouldRetainChannelWithoutSubscribers(
+    channel: ConversationChannel,
+  ): boolean {
+    if (this.messageQueue?.hasPendingItems(channel.conversationId)) {
+      return true;
+    }
+    return (
+      channel.lastRunState === "RUN_STATE_RUNNING" ||
+      channel.lastRunState === "RUN_STATE_CANCELLING"
+    );
+  }
+
+  private scheduleChannelIdleGrace(channel: ConversationChannel): void {
+    if (channel.stopped || channel.subscribers.size > 0) {
+      return;
+    }
+    if (this.channelIdleGraceMs <= 0 && !this.shouldRetainChannelWithoutSubscribers(channel)) {
+      this.destroyChannel(channel);
+      return;
+    }
+    if (channel.idleGraceTimer !== null) {
+      clearTimeout(channel.idleGraceTimer);
+      channel.idleGraceTimer = null;
+    }
+    const graceMs = Math.max(1_000, this.channelIdleGraceMs);
+    channel.idleGraceTimer = setTimeout(() => {
+      channel.idleGraceTimer = null;
+      if (channel.stopped || channel.subscribers.size > 0) {
+        return;
+      }
+      if (this.shouldRetainChannelWithoutSubscribers(channel)) {
+        this.scheduleChannelIdleGrace(channel);
+        return;
+      }
+      this.destroyChannel(channel);
+    }, graceMs);
+    channel.idleGraceTimer.unref();
+  }
+
+  private cancelChannelIdleGrace(channel: ConversationChannel): void {
+    if (channel.idleGraceTimer !== null) {
+      clearTimeout(channel.idleGraceTimer);
+      channel.idleGraceTimer = null;
+    }
+  }
+
   private emitConversationFrame(
     channel: ConversationChannel,
     frame: SequencedConversationFrame,
   ): void {
     this.pushToRingBuffer(channel, frame);
+    if (channel.subscribers.size === 0) {
+      return;
+    }
+    const serialized = JSON.stringify(frame);
     for (const conn of Array.from(channel.subscribers)) {
       if (!conn.closed) {
-        this.sendFrame(conn, frame);
+        this.sendSerializedFrame(conn, serialized);
       }
     }
   }
 
   private sendFrame(conn: ConnectionState, frame: ServerFrame): void {
+    if (conn.closed) {
+      return;
+    }
+    this.sendSerializedFrame(conn, JSON.stringify(frame));
+  }
+
+  private sendSerializedFrame(conn: ConnectionState, serialized: string): void {
     if (conn.closed) {
       return;
     }
@@ -615,7 +866,7 @@ export class StreamHub {
       return;
     }
     try {
-      conn.socket.send(JSON.stringify(frame));
+      conn.socket.send(serialized);
     } catch {
       this.teardownConnection(conn);
     }
@@ -650,13 +901,17 @@ export class StreamHub {
 
     const frame = parsed.data;
     if (frame.type === "ping") {
-      this.sendFrame(conn, { type: "pong", ts: frame.ts });
+      this.sendFrame(conn, { type: "pong", ts: frame.ts, serverTs: Date.now() });
       return;
     }
 
     if (frame.type === "subscribe_global") {
       conn.globalSubscribed = true;
       void this.broadcastQuotaToConnection(conn);
+      const pendingOps = this.akagiPulse?.getPendingOps() ?? [];
+      if (pendingOps.length > 0) {
+        this.sendFrame(conn, { type: "akagi.pulse_ops", ops: pendingOps });
+      }
       return;
     }
 
@@ -702,9 +957,15 @@ export class StreamHub {
       ringBuffer: [],
       watcher: null,
       stateTimer: null,
+      stepStateFollowUpTimer: null,
+      idleGraceTimer: null,
       statePollInFlight: false,
       lastStateKey: null,
       lastRunState: "RUN_STATE_IDLE",
+      lastActivityPhase: "idle",
+      lastActiveBackgroundTaskCount: 0,
+      lastPermissionMode: null,
+      lastContextUsage: null,
       lastTitle: null,
       lastUpdatedAt: new Date().toISOString(),
       lastAwaitingDesktopInput: false,
@@ -728,22 +989,30 @@ export class StreamHub {
     }
 
     const channel = this.getOrCreateChannel(conversationId);
+    this.cancelChannelIdleGrace(channel);
     const afterStepIndex = lastStepIndex ?? -1;
+    const clientRequestedSeqReplay = lastSeq !== undefined && lastSeq > 0;
+    let resyncRequired = false;
 
     if (lastSeq !== undefined && lastSeq > channel.seq) {
       channel.seq = lastSeq;
     }
 
     // Attempt exact cursor replay from ring buffer when client supplies lastSeq > 0
-    if (lastSeq !== undefined && lastSeq > 0 && channel.ringBuffer.length > 0) {
-      const oldestSeq = channel.ringBuffer[0]!.seq;
-      if (lastSeq >= oldestSeq - 1) {
+    if (clientRequestedSeqReplay) {
+      const oldestSeq =
+        channel.ringBuffer.length > 0 ? channel.ringBuffer[0]!.seq : null;
+      if (oldestSeq !== null && lastSeq! >= oldestSeq - 1) {
         let replayedCount = 0;
+        let replayedStateFrame = false;
         for (const buffered of channel.ringBuffer) {
           if (conn.closed) {
             return;
           }
-          if (buffered.seq > lastSeq) {
+          if (buffered.seq > lastSeq!) {
+            if (buffered.type === "conversation.state") {
+              replayedStateFrame = true;
+            }
             this.sendFrame(conn, buffered);
             replayedCount += 1;
           }
@@ -754,6 +1023,48 @@ export class StreamHub {
         // Always re-emit unresolved ACP interactive requests on reconnect so sheets never deadlock
         if (this.acpEngine?.hasSession(conversationId)) {
           this.emitPendingAcpRequestsToConn(conn, channel, conversationId);
+          const summary = this.acpEngine.getConversation(conversationId);
+          if (summary && !conn.closed) {
+            this.sendFrame(conn, {
+              type: "conversation.state",
+              seq: this.nextChannelSeq(channel),
+              conversationId,
+              runState: summary.runState,
+              activityPhase: summary.activityPhase ?? "idle",
+              activeBackgroundTaskCount: summary.activeBackgroundTaskCount ?? 0,
+              permissionMode: summary.permissionMode ?? "request_review",
+              contextUsage: summary.contextUsage ?? null,
+              title: summary.title,
+              awaitingDesktopInput: false,
+              updatedAt: summary.updatedAt,
+            });
+          }
+        } else if (this.liveEngine?.isReady()) {
+          if (!replayedStateFrame && channel.lastStateKey !== null && !conn.closed) {
+            this.sendFrame(conn, {
+              type: "conversation.state",
+              seq: this.nextChannelSeq(channel),
+              conversationId,
+              runState: channel.lastRunState,
+              activityPhase: channel.lastActivityPhase,
+              activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+              permissionMode: null,
+              contextUsage: channel.lastContextUsage,
+              title: channel.lastTitle,
+              awaitingDesktopInput: channel.lastAwaitingDesktopInput,
+              updatedAt: channel.lastUpdatedAt,
+            });
+          }
+          void this.pollChannelState(channel);
+        }
+
+        if (this.messageQueue && !conn.closed) {
+          this.sendFrame(conn, {
+            type: "conversation.queue_updated",
+            seq: this.nextChannelSeq(channel),
+            conversationId,
+            items: this.messageQueue.list(conversationId),
+          });
         }
 
         this.sendFrame(conn, {
@@ -766,6 +1077,8 @@ export class StreamHub {
         });
         return;
       }
+      // Ring buffer missed (evicted overflow, expired grace TTL, or bridge restart)
+      resyncRequired = true;
     }
 
     // ACP session subscription (initial or ring-buffer fallback)
@@ -807,6 +1120,10 @@ export class StreamHub {
       const summary = this.acpEngine.getConversation(conversationId);
       if (summary && !conn.closed) {
         channel.lastRunState = summary.runState;
+        channel.lastActivityPhase = summary.activityPhase ?? "idle";
+        channel.lastActiveBackgroundTaskCount = summary.activeBackgroundTaskCount ?? 0;
+        channel.lastPermissionMode = summary.permissionMode ?? "request_review";
+        channel.lastContextUsage = summary.contextUsage ?? null;
         channel.lastTitle = summary.title;
         channel.lastUpdatedAt = summary.updatedAt;
         this.sendFrame(conn, {
@@ -814,9 +1131,22 @@ export class StreamHub {
           seq: this.nextChannelSeq(channel),
           conversationId,
           runState: summary.runState,
+          activityPhase: channel.lastActivityPhase,
+          activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+          permissionMode: channel.lastPermissionMode,
+          contextUsage: channel.lastContextUsage,
           title: summary.title,
           awaitingDesktopInput: false,
           updatedAt: summary.updatedAt,
+        });
+      }
+
+      if (this.messageQueue && !conn.closed) {
+        this.sendFrame(conn, {
+          type: "conversation.queue_updated",
+          seq: this.nextChannelSeq(channel),
+          conversationId,
+          items: this.messageQueue.list(conversationId),
         });
       }
 
@@ -829,7 +1159,7 @@ export class StreamHub {
         latestSeq: channel.seq,
         latestStepIndex: channel.latestStep?.stepIndex ?? afterStepIndex,
         replayedCount,
-        resyncRequired: false,
+        resyncRequired,
       });
       return;
     }
@@ -866,6 +1196,10 @@ export class StreamHub {
 
     const allSteps = snapshot.steps;
     const latestFromDisk = allSteps[allSteps.length - 1] ?? null;
+    channel.lastContextUsage = extractLatestContextUsage(allSteps);
+    channel.lastActiveBackgroundTaskCount = extractBackgroundTasksFromSteps(allSteps).filter(
+      (t) => t.status === "running",
+    ).length;
     if (
       latestFromDisk &&
       (!channel.latestStep ||
@@ -913,16 +1247,32 @@ export class StreamHub {
           if (channel.stopped) {
             return;
           }
-          // Invalidate REST cache so GET /transcript sees fresh delta
-          this.transcriptStore.invalidate(this.brainDir, conversationId);
+          // TranscriptStore reads incrementally from byteOffset & guards same-size rewrites;
+          // do NOT invalidate cached byteOffset/fullCursor on append!
           channel.activeBoostUntilMs = Date.now() + ACTIVE_BOOST_WINDOW_MS;
           channel.watcher?.setPollInterval(this.getActiveWatchPollMs());
+          this.rescheduleStateTimer(channel);
 
           if (
             !channel.latestStep ||
             step.stepIndex >= channel.latestStep.stepIndex
           ) {
             channel.latestStep = step;
+          }
+
+          if (step.contextUsage && step.contextUsage.usedTokens > 0) {
+            channel.lastContextUsage = step.contextUsage;
+          }
+          if (step.toolCalls.length > 0) {
+            const bgDelta = extractBackgroundTasksFromSteps([step]).filter(
+              (t) => t.status === "running",
+            ).length;
+            if (bgDelta > 0) {
+              channel.lastActiveBackgroundTaskCount = Math.max(
+                channel.lastActiveBackgroundTaskCount,
+                bgDelta,
+              );
+            }
           }
 
           this.emitConversationFrame(channel, {
@@ -932,6 +1282,29 @@ export class StreamHub {
             step,
           });
 
+          // When a final assistant step finishes with no pending tools, confirm IDLE promptly
+          if (
+            step.role === "assistant" &&
+            step.status.toUpperCase() === "DONE" &&
+            step.toolCalls.length === 0 &&
+            this.liveEngine?.isReady()
+          ) {
+            if (channel.stepStateFollowUpTimer !== null) {
+              clearTimeout(channel.stepStateFollowUpTimer);
+            }
+            channel.stepStateFollowUpTimer = setTimeout(() => {
+              channel.stepStateFollowUpTimer = null;
+              if (
+                !channel.stopped &&
+                (channel.subscribers.size > 0 ||
+                  this.shouldRetainChannelWithoutSubscribers(channel))
+              ) {
+                void this.pollChannelState(channel);
+              }
+            }, 500);
+            channel.stepStateFollowUpTimer.unref();
+          }
+
           // Immediately propagate awaitingDesktopInput flips without waiting for state timer
           const awaitingNow = detectAwaitingDesktopInput(
             channel.latestStep ? [channel.latestStep] : [],
@@ -939,16 +1312,16 @@ export class StreamHub {
           if (awaitingNow !== channel.lastAwaitingDesktopInput) {
             channel.lastAwaitingDesktopInput = awaitingNow;
             channel.lastUpdatedAt = new Date().toISOString();
-            channel.lastStateKey = JSON.stringify([
-              channel.lastRunState,
-              channel.lastTitle,
-              awaitingNow,
-            ]);
+            channel.lastStateKey = this.computeChannelStateKey(channel);
             this.emitConversationFrame(channel, {
               type: "conversation.state",
               seq: this.nextChannelSeq(channel),
               conversationId,
               runState: channel.lastRunState,
+              activityPhase: channel.lastActivityPhase,
+              activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+              permissionMode: channel.lastPermissionMode,
+              contextUsage: channel.lastContextUsage,
               title: channel.lastTitle,
               awaitingDesktopInput: awaitingNow,
               updatedAt: channel.lastUpdatedAt,
@@ -984,15 +1357,29 @@ export class StreamHub {
           seq: this.nextChannelSeq(channel),
           conversationId,
           runState: channel.lastRunState,
+          activityPhase: channel.lastActivityPhase,
+          activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+          permissionMode: null,
+          contextUsage: channel.lastContextUsage,
           title: channel.lastTitle,
           awaitingDesktopInput: channel.lastAwaitingDesktopInput,
           updatedAt: channel.lastUpdatedAt,
         });
       }
+      // Always trigger a fresh LS check on subscribe/reconnect so IDLE transitions are never missed
+      void this.pollChannelState(channel);
       if (!channel.stateTimer) {
-        void this.pollChannelState(channel);
         this.rescheduleStateTimer(channel);
       }
+    }
+
+    if (this.messageQueue && !conn.closed) {
+      this.sendFrame(conn, {
+        type: "conversation.queue_updated",
+        seq: this.nextChannelSeq(channel),
+        conversationId,
+        items: this.messageQueue.list(conversationId),
+      });
     }
 
     this.sendFrame(conn, {
@@ -1001,7 +1388,7 @@ export class StreamHub {
       latestSeq: channel.seq,
       latestStepIndex: channel.latestStep?.stepIndex ?? afterStepIndex,
       replayedCount: replayedSteps.length,
-      resyncRequired: false,
+      resyncRequired,
     });
   }
 
@@ -1047,7 +1434,9 @@ export class StreamHub {
       channel.stopped ||
       channel.statePollInFlight ||
       !this.liveEngine?.isReady() ||
-      channel.subscribers.size === 0
+      (channel.subscribers.size === 0 &&
+        !this.shouldRetainChannelWithoutSubscribers(channel) &&
+        channel.idleGraceTimer === null)
     ) {
       return;
     }
@@ -1056,23 +1445,26 @@ export class StreamHub {
       const summary = await this.liveEngine.getConversation(
         channel.conversationId,
       );
-      if (channel.stopped || channel.subscribers.size === 0) {
+      if (channel.stopped) {
         return;
       }
       const prevRunState = channel.lastRunState;
       const awaitingDesktopInput = detectAwaitingDesktopInput(
         channel.latestStep ? [channel.latestStep] : [],
       );
+      const activityPhase: ActivityPhase =
+        summary.runState === "RUN_STATE_RUNNING"
+          ? "foreground_busy"
+          : channel.lastActiveBackgroundTaskCount > 0
+            ? "background_only"
+            : "idle";
       channel.lastRunState = summary.runState;
+      channel.lastActivityPhase = activityPhase;
       channel.lastTitle = summary.title;
       channel.lastUpdatedAt = summary.updatedAt;
       channel.lastAwaitingDesktopInput = awaitingDesktopInput;
 
-      const stateKey = JSON.stringify([
-        summary.runState,
-        summary.title,
-        awaitingDesktopInput,
-      ]);
+      const stateKey = this.computeChannelStateKey(channel);
 
       if (stateKey !== channel.lastStateKey) {
         channel.lastStateKey = stateKey;
@@ -1081,6 +1473,10 @@ export class StreamHub {
           seq: this.nextChannelSeq(channel),
           conversationId: channel.conversationId,
           runState: summary.runState,
+          activityPhase,
+          activeBackgroundTaskCount: channel.lastActiveBackgroundTaskCount,
+          permissionMode: null,
+          contextUsage: channel.lastContextUsage,
           title: summary.title,
           awaitingDesktopInput,
           updatedAt: summary.updatedAt,
@@ -1094,12 +1490,19 @@ export class StreamHub {
       );
       this.rescheduleStateTimer(channel);
 
-      // Broadcast fresh quota when a turn finishes RUNNING -> IDLE
+      // Broadcast fresh quota and flush any FIFO queued messages when a turn finishes RUNNING -> IDLE
+      // (or when a queued message is waiting on an already-IDLE conversation)
       if (
         prevRunState === "RUN_STATE_RUNNING" &&
         summary.runState === "RUN_STATE_IDLE"
       ) {
         void this.broadcastQuotaIfSubscribed();
+        this.messageQueue?.onConversationReady(channel.conversationId);
+      } else if (
+        summary.runState === "RUN_STATE_IDLE" &&
+        this.messageQueue?.hasPendingItems(channel.conversationId)
+      ) {
+        this.messageQueue.onConversationReady(channel.conversationId);
       }
     } catch {
       // Ignore transient upstream polling errors so active transcript streaming continues
@@ -1122,7 +1525,12 @@ export class StreamHub {
     channel.stateTimer = setTimeout(() => {
       channel.stateTimer = null;
       void this.pollChannelState(channel).finally(() => {
-        if (!channel.stopped && channel.subscribers.size > 0) {
+        if (
+          !channel.stopped &&
+          (channel.subscribers.size > 0 ||
+            channel.idleGraceTimer !== null ||
+            this.shouldRetainChannelWithoutSubscribers(channel))
+        ) {
           this.rescheduleStateTimer(channel);
         }
       });
@@ -1141,15 +1549,20 @@ export class StreamHub {
     }
     channel.subscribers.delete(conn);
     if (channel.subscribers.size === 0) {
-      this.destroyChannel(channel);
+      this.scheduleChannelIdleGrace(channel);
     }
   }
 
   private destroyChannel(channel: ConversationChannel): void {
     channel.stopped = true;
+    this.cancelChannelIdleGrace(channel);
     if (channel.stateTimer !== null) {
       clearTimeout(channel.stateTimer);
       channel.stateTimer = null;
+    }
+    if (channel.stepStateFollowUpTimer !== null) {
+      clearTimeout(channel.stepStateFollowUpTimer);
+      channel.stepStateFollowUpTimer = null;
     }
     if (channel.watcher !== null) {
       channel.watcher.stop();
@@ -1161,7 +1574,7 @@ export class StreamHub {
 
   private handleAcpEvent(event: AcpBridgeEvent): void {
     const channel = this.channels.get(event.conversationId);
-    if (!channel || channel.stopped || channel.subscribers.size === 0) {
+    if (!channel || channel.stopped) {
       return;
     }
 
@@ -1200,9 +1613,25 @@ export class StreamHub {
           step: event.step,
         });
         break;
+      case "transcript.reset":
+        channel.latestStep =
+          event.steps.length > 0 ? event.steps[event.steps.length - 1]! : null;
+        channel.ringBuffer.length = 0;
+        this.emitConversationFrame(channel, {
+          type: "transcript.reset",
+          seq,
+          conversationId: event.conversationId,
+          steps: event.steps,
+          latestStepIndex: event.latestStepIndex,
+        });
+        break;
       case "conversation.state": {
         const prevRunState = channel.lastRunState;
         channel.lastRunState = event.runState;
+        channel.lastActivityPhase = event.activityPhase;
+        channel.lastActiveBackgroundTaskCount = event.activeBackgroundTaskCount;
+        channel.lastPermissionMode = event.permissionMode;
+        channel.lastContextUsage = event.contextUsage;
         channel.lastTitle = event.title;
         channel.lastUpdatedAt = event.updatedAt;
         this.emitConversationFrame(channel, {
@@ -1210,6 +1639,10 @@ export class StreamHub {
           seq,
           conversationId: event.conversationId,
           runState: event.runState,
+          activityPhase: event.activityPhase,
+          activeBackgroundTaskCount: event.activeBackgroundTaskCount,
+          permissionMode: event.permissionMode,
+          contextUsage: event.contextUsage,
           title: event.title,
           awaitingDesktopInput: event.awaitingDesktopInput,
           updatedAt: event.updatedAt,
@@ -1278,7 +1711,7 @@ export class StreamHub {
     this.acpDeltaBuckets.delete(conversationId);
 
     const channel = this.channels.get(conversationId);
-    if (!channel || channel.stopped || channel.subscribers.size === 0) {
+    if (!channel || channel.stopped) {
       return;
     }
 
@@ -1348,12 +1781,7 @@ export class StreamHub {
     }
     try {
       const quota = await this.agyCli.getQuota();
-      const frame: ServerFrame = { type: "quota.updated", quota };
-      for (const conn of this.connections) {
-        if (!conn.closed && conn.globalSubscribed) {
-          this.sendFrame(conn, frame);
-        }
-      }
+      this.broadcastGlobalFrame({ type: "quota.updated", quota });
     } catch {
       // Non-fatal: quota CLI may be temporarily unavailable
     }

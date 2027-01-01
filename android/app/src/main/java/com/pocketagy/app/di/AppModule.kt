@@ -2,6 +2,9 @@ package com.pocketagy.app.di
 
 import android.content.Context
 import androidx.room.Room
+import com.pocketagy.app.core.akagi.AkagiAlarmScheduler
+import com.pocketagy.app.core.akagi.AkagiTimerDao
+import com.pocketagy.app.core.akagi.AkagiTimerDatabase
 import com.pocketagy.app.core.network.BridgeApiClient
 import com.pocketagy.app.core.network.BridgeWebSocket
 import com.pocketagy.app.core.network.NetworkMonitor
@@ -17,7 +20,9 @@ import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
+import okhttp3.Cache
 import okhttp3.OkHttpClient
+import java.io.File
 import java.util.concurrent.TimeUnit
 import javax.inject.Singleton
 
@@ -37,11 +42,14 @@ object AppModule {
 
     @Provides
     @Singleton
-    fun provideOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
+    fun provideOkHttpClient(
+        @ApplicationContext context: Context,
+    ): OkHttpClient = OkHttpClient.Builder()
+        .cache(Cache(File(context.cacheDir, "http_cache"), 32L * 1024L * 1024L))
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(60, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)
-        .pingInterval(15, TimeUnit.SECONDS)
+        .pingInterval(30, TimeUnit.SECONDS)
         .build()
 
     @Provides
@@ -73,7 +81,8 @@ object AppModule {
     fun provideConnectionStore(
         @ApplicationContext context: Context,
         tokenCipher: TokenCipher,
-    ): ConnectionStore = ConnectionStore(context = context, tokenCipher = tokenCipher)
+        json: Json,
+    ): ConnectionStore = ConnectionStore(context = context, tokenCipher = tokenCipher, json = json)
 
     @Provides
     @Singleton
@@ -95,4 +104,24 @@ object AppModule {
     @Provides
     @Singleton
     fun provideDao(db: PocketAgyDatabase): PocketAgyDao = db.dao()
+
+    @Provides
+    @Singleton
+    fun provideAkagiTimerDatabase(
+        @ApplicationContext context: Context,
+    ): AkagiTimerDatabase = Room.databaseBuilder(
+        context,
+        AkagiTimerDatabase::class.java,
+        "akagi_timers.db",
+    ).build()
+
+    @Provides
+    @Singleton
+    fun provideAkagiTimerDao(db: AkagiTimerDatabase): AkagiTimerDao = db.timerDao()
+
+    @Provides
+    @Singleton
+    fun provideAkagiAlarmScheduler(
+        @ApplicationContext context: Context,
+    ): AkagiAlarmScheduler = AkagiAlarmScheduler(context = context)
 }

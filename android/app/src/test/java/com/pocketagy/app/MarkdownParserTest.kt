@@ -212,4 +212,37 @@ class MarkdownParserTest {
             inlines,
         )
     }
+
+    @Test
+    fun recoversGracefullyWhenTruncatedMarkerDropsClosingCodeFence() {
+        val md = """
+            ### 1. Proposed Workspace Structure
+
+            ```text
+            Akagi/
+            ├── AGENTS.md
+            <truncated 5460 bytes>
+
+            ---
+
+            ### 4. Memory Lifecycle
+
+            1. **Always-On Wake-Up:** Immediate context.
+               - Distills unconsolidated episodes
+        """.trimIndent()
+
+        val blocks = MarkdownParser.parse(md)
+        assertEquals(MdBlock.Heading(3, "1. Proposed Workspace Structure"), blocks[0])
+        assertTrue(blocks[1] is MdBlock.CodeBlock)
+        assertEquals(MdBlock.Divider, blocks[2])
+        assertEquals(MdBlock.Heading(3, "4. Memory Lifecycle"), blocks[3])
+        assertEquals(
+            MdBlock.OrderedList(start = 1, items = listOf("**Always-On Wake-Up:** Immediate context.")),
+            blocks[4],
+        )
+        assertEquals(
+            MdBlock.BulletList(items = listOf("Distills unconsolidated episodes"), indents = listOf(1)),
+            blocks[5],
+        )
+    }
 }

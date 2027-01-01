@@ -13,7 +13,9 @@
     { "$ref": "#/$defs/ServerPong" },
     { "$ref": "#/$defs/ServerSubscribeAck" },
     { "$ref": "#/$defs/ServerTranscriptStep" },
+    { "$ref": "#/$defs/ServerTranscriptReset" },
     { "$ref": "#/$defs/ServerConversationState" },
+    { "$ref": "#/$defs/ServerConversationQueueUpdated" },
     { "$ref": "#/$defs/ServerConversationsDelta" },
     { "$ref": "#/$defs/ServerProjectsUpdated" },
     { "$ref": "#/$defs/ServerAcpDelta" },
@@ -22,6 +24,10 @@
     { "$ref": "#/$defs/ServerAcpPermissionRequest" },
     { "$ref": "#/$defs/ServerAcpElicitationRequest" },
     { "$ref": "#/$defs/ServerQuotaUpdated" },
+    { "$ref": "#/$defs/ServerAkagiPulseOps" },
+    { "$ref": "#/$defs/ServerAkagiTimersRefreshRequested" },
+    { "$ref": "#/$defs/ServerAkagiRoomsUpdated" },
+    { "$ref": "#/$defs/ServerAkagiTimerInterrupted" },
     { "$ref": "#/$defs/ServerError" }
   ],
   "$defs": {
@@ -85,7 +91,8 @@
       "required": ["type", "ts"],
       "properties": {
         "type": { "const": "pong" },
-        "ts": { "type": "integer" }
+        "ts": { "type": "integer" },
+        "serverTs": { "type": "integer" }
       }
     },
     "ServerSubscribeAck": {
@@ -110,6 +117,17 @@
         "step": { "type": "object" }
       }
     },
+    "ServerTranscriptReset": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "steps", "latestStepIndex"],
+      "properties": {
+        "type": { "const": "transcript.reset" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "steps": { "type": "array", "items": { "type": "object" } },
+        "latestStepIndex": { "type": "integer", "minimum": -1 }
+      }
+    },
     "ServerConversationState": {
       "type": "object",
       "required": ["type", "seq", "conversationId", "runState", "updatedAt"],
@@ -118,9 +136,23 @@
         "seq": { "type": "integer", "minimum": 1 },
         "conversationId": { "type": "string" },
         "runState": { "enum": ["RUN_STATE_IDLE", "RUN_STATE_RUNNING", "RUN_STATE_CANCELLING"] },
+        "activityPhase": { "enum": ["idle", "foreground_busy", "background_only"] },
+        "activeBackgroundTaskCount": { "type": "integer", "minimum": 0 },
+        "permissionMode": { "type": ["string", "null"], "enum": ["request_review", "auto", "turbo", null] },
+        "contextUsage": { "type": ["object", "null"] },
         "title": { "type": ["string", "null"] },
         "awaitingDesktopInput": { "type": "boolean" },
         "updatedAt": { "type": "string", "format": "date-time" }
+      }
+    },
+    "ServerConversationQueueUpdated": {
+      "type": "object",
+      "required": ["type", "seq", "conversationId", "items"],
+      "properties": {
+        "type": { "const": "conversation.queue_updated" },
+        "seq": { "type": "integer", "minimum": 1 },
+        "conversationId": { "type": "string" },
+        "items": { "type": "array", "items": { "type": "object" } }
       }
     },
     "ServerConversationsDelta": {
@@ -208,6 +240,42 @@
       "properties": {
         "type": { "const": "quota.updated" },
         "quota": { "type": "object" }
+      }
+    },
+    "ServerAkagiPulseOps": {
+      "type": "object",
+      "required": ["type", "ops"],
+      "properties": {
+        "type": { "const": "akagi.pulse_ops" },
+        "ops": { "type": "array", "items": { "type": "object" } }
+      }
+    },
+    "ServerAkagiTimersRefreshRequested": {
+      "type": "object",
+      "required": ["type", "requestId"],
+      "properties": {
+        "type": { "const": "akagi.timers_refresh_requested" },
+        "requestId": { "type": "string" }
+      }
+    },
+    "ServerAkagiRoomsUpdated": {
+      "type": "object",
+      "required": ["type", "snapshot"],
+      "properties": {
+        "type": { "const": "akagi.rooms_updated" },
+        "snapshot": { "type": "object" }
+      }
+    },
+    "ServerAkagiTimerInterrupted": {
+      "type": "object",
+      "required": ["type", "timerId", "deliveryKey", "reason"],
+      "properties": {
+        "type": { "const": "akagi.timer_interrupted" },
+        "timerId": { "type": "string" },
+        "deliveryKey": { "type": "string" },
+        "reason": { "type": "string" },
+        "resetAt": { "type": ["string", "null"], "format": "date-time" },
+        "message": { "type": ["string", "null"] }
       }
     },
     "ServerError": {

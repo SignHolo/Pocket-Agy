@@ -6,6 +6,7 @@ import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.decodeServerFrame
 import com.pocketagy.app.core.monitor.AgentMonitorTracker
 import com.pocketagy.app.core.monitor.MonitorAlert
+import com.pocketagy.app.ui.chat.acp.resolvePermissionDisplay
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
 import org.junit.Assert.assertEquals
@@ -90,5 +91,38 @@ class Phase4AcpTest {
             ElicitationAnswerRequest(mapOf("q1" to JsonPrimitive("Debug"))),
         )
         assertTrue(elicitJson.contains("\"Debug\""))
+    }
+
+    @Test
+    fun resolvesLongDuplicatePermissionCommandWithoutRepeatingInHeaderOrSummary() {
+        val giantCommand = "python tools/desk.py collect \"C:/a/1.jpg\" --title \"One\"; python tools/desk.py collect \"C:/a/2.jpg\" --title \"Two\""
+        val display = resolvePermissionDisplay(
+            ServerFrame.AcpPermissionRequestFrame(
+                seq = 9,
+                conversationId = "s1",
+                requestId = "r9",
+                toolName = giantCommand,
+                summary = giantCommand,
+                commandOrPath = giantCommand,
+            ),
+        )
+        assertEquals("Run Command (python)", display.toolLabel)
+        assertEquals(giantCommand, display.commandText)
+        assertTrue(display.summaryText.length < 100)
+        assertTrue(!display.summaryText.contains("desk.py"))
+
+        val shortDisplay = resolvePermissionDisplay(
+            ServerFrame.AcpPermissionRequestFrame(
+                seq = 10,
+                conversationId = "s1",
+                requestId = "r10",
+                toolName = "Edit File",
+                summary = "Update AGENTS.md with new memory block",
+                commandOrPath = "AGENTS.md",
+            ),
+        )
+        assertEquals("Edit File", shortDisplay.toolLabel)
+        assertEquals("Update AGENTS.md with new memory block", shortDisplay.summaryText)
+        assertEquals("AGENTS.md", shortDisplay.commandText)
     }
 }

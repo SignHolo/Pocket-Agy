@@ -1,3 +1,6 @@
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { PassThrough } from "node:stream";
 import { describe, expect, it } from "vitest";
 import { loadConfig } from "../src/config.js";
@@ -298,6 +301,239 @@ describe("AcpEngine & Interactive ACP routes", () => {
       });
     } finally {
       await app.close();
+    }
+  });
+
+  it("reaps idle agy acp workers, transparently resumes sessions on demand, persists across restarts, and honors defaultEngine=acp", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-agy-acp-idle-"));
+    const storageFilePath = path.join(tempDir, "acp-sessions.json");
+    let spawnCount = 0;
+    const methodsSeen: string[] = [];
+
+    const transportFactory = () => {
+      spawnCount += 1;
+      return new MockAcpTransport((msg, send) => {
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (!method) return;
+        methodsSeen.push(method);
+
+        if (method === "initialize") {
+          send({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+        } else if (method === "session/new") {
+          send({ jsonrpc: "2.0", id, result: { sessionId: "acp-idle-1" } });
+        } else if (method === "session/resume") {
+          send({ jsonrpc: "2.0", id, result: {} });
+        } else if (method === "session/set_config_option") {
+          send({ jsonrpc: "2.0", id, result: {} });
+        } else if (method === "session/prompt") {
+          const params = msg.params as { sessionId: string };
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: params.sessionId,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: `Reply #${spawnCount}` },
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }
+      });
+    };
+
+    try {
+      const config = loadConfig({
+        POCKET_AGY_LOG_LEVEL: "silent",
+        POCKET_AGY_DEFAULT_ENGINE: "acp",
+        POCKET_AGY_ACP_IDLE_TIMEOUT_MS: "60",
+        ANTIGRAVITY_EXECUTABLE_DATA_DIR: tempDir,
+      });
+
+      const acpEngine = new AcpEngine({
+        transportFactory,
+        idleTimeoutMs: 60,
+        storageFilePath,
+      });
+
+      const { app, pairing } = await createServer(config, { acpEngine });
+      try {
+        const challenge = pairing.getOrCreateChallenge();
+        const pairRes = await app.inject({
+          method: "POST",
+          url: "/api/v1/pair/exchange",
+          payload: { pin: challenge.pin, deviceName: "Idle Test", platform: "android" },
+        });
+        const { accessToken } = pairRes.json() as { accessToken: string };
+        const auth = { authorization: `Bearer ${accessToken}` };
+
+        // Empty list returns 200 in standalone ACP-default mode (not 503) and does not spawn agy
+        const emptyRes = await app.inject({
+          method: "GET",
+          url: "/api/v1/conversations",
+          headers: auth,
+        });
+        expect(emptyRes.statusCode).toBe(200);
+        expect(emptyRes.json()).toEqual({
+          conversations: [],
+          nextPageToken: null,
+          isCompleteSnapshot: true,
+        });
+        expect(spawnCount).toBe(0);
+
+        // Creating a conversation without specifying engine routes to ACP
+        const createRes = await app.inject({
+          method: "POST",
+          url: "/api/v1/conversations",
+          headers: auth,
+          payload: { prompt: "First ping" },
+        });
+        expect(createRes.statusCode).toBe(201);
+        expect(createRes.json()).toMatchObject({ id: "acp-idle-1", engine: "acp" });
+
+        await waitFor(() => acpEngine.getTranscript("acp-idle-1").length === 2);
+        expect(spawnCount).toBe(1);
+
+        // Wait for idle reaper to close the agy acp process
+        await waitFor(() => !acpEngine.isClientConnected());
+
+        // Follow-up message wakes a fresh agy acp worker and transparently calls session/resume
+        const followUpRes = await app.inject({
+          method: "POST",
+          url: "/api/v1/conversations/acp-idle-1/messages",
+          headers: auth,
+          payload: { content: "Second ping after sleep" },
+        });
+        expect(followUpRes.statusCode).toBe(202);
+        await waitFor(() => acpEngine.getTranscript("acp-idle-1").length === 4);
+        expect(spawnCount).toBe(2);
+        expect(methodsSeen).toContain("session/resume");
+      } finally {
+        await app.close();
+      }
+
+      // Reload into a fresh AcpEngine instance without spawning agy
+      const reloaded = new AcpEngine({
+        transportFactory,
+        idleTimeoutMs: 60,
+        storageFilePath,
+      });
+      await reloaded.load();
+      expect(reloaded.isClientConnected()).toBe(false);
+      expect(spawnCount).toBe(2);
+      const restored = await reloaded.listConversations();
+      expect(restored.conversations).toHaveLength(1);
+      expect(restored.conversations[0]?.id).toBe("acp-idle-1");
+      expect(reloaded.getTranscript("acp-idle-1")).toHaveLength(4);
+      reloaded.close();
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("locks manually renamed ACP session titles against session_info_update across turns and persistence reload", async () => {
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pocket-agy-title-lock-"));
+    const storageFilePath = path.join(tempDir, "acp-sessions.json");
+    let promptTurn = 0;
+
+    const transportFactory = () =>
+      new MockAcpTransport((msg, send) => {
+        const id = msg.id as number | undefined;
+        const method = msg.method as string | undefined;
+        if (method === "initialize") {
+          send({ jsonrpc: "2.0", id, result: { protocolVersion: 1 } });
+          return;
+        }
+        if (method === "session/new") {
+          send({ jsonrpc: "2.0", id, result: { sessionId: "acp-title-1" } });
+          return;
+        }
+        if (
+          method === "session/resume" ||
+          method === "session/load" ||
+          method === "session/set_config_option"
+        ) {
+          send({ jsonrpc: "2.0", id, result: {} });
+          return;
+        }
+        if (method === "session/prompt") {
+          promptTurn += 1;
+          const sid = (msg.params as Record<string, unknown>).sessionId as string;
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "session_info_update",
+                title: promptTurn === 1 ? "Auto Generated Title" : "Original Agy Title",
+              },
+            },
+          });
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: {
+              sessionId: sid,
+              update: {
+                sessionUpdate: "agent_message_chunk",
+                content: { type: "text", text: `Reply ${promptTurn}` },
+              },
+            },
+          });
+          send({ jsonrpc: "2.0", id, result: { stopReason: "end_turn" } });
+        }
+      });
+
+    try {
+      const engine = new AcpEngine({
+        transportFactory,
+        idleTimeoutMs: 0,
+        storageFilePath,
+      });
+      const deltas: string[] = [];
+      engine.onConversationsDelta((d) => {
+        for (const u of d.upserted) {
+          deltas.push(u.title);
+        }
+      });
+
+      await engine.createConversation({ prompt: "Hello there" });
+      await waitFor(() => engine.getTranscript("acp-title-1").length === 2);
+      // Before manual rename, session_info_update updates the title & emits delta
+      expect(engine.getConversation("acp-title-1")?.title).toBe("Auto Generated Title");
+      expect(deltas).toContain("Auto Generated Title");
+
+      // Manually rename -> locks title
+      const updated = engine.updateConversation("acp-title-1", { title: "Bedroom" });
+      expect(updated.title).toBe("Bedroom");
+
+      // Next turn emits session_info_update with agy's old title -> MUST NOT overwrite
+      await engine.sendMessage({ conversationId: "acp-title-1", content: "Still Bedroom?" });
+      await waitFor(() => engine.getTranscript("acp-title-1").length === 4);
+      expect(engine.getConversation("acp-title-1")?.title).toBe("Bedroom");
+
+      engine.close();
+      await engine.flush();
+
+      // Reload from disk and verify customTitle persisted
+      const reloaded = new AcpEngine({
+        transportFactory,
+        idleTimeoutMs: 0,
+        storageFilePath,
+      });
+      await reloaded.load();
+      expect(reloaded.getConversation("acp-title-1")?.title).toBe("Bedroom");
+
+      await reloaded.sendMessage({ conversationId: "acp-title-1", content: "After restart?" });
+      await waitFor(() => reloaded.getTranscript("acp-title-1").length === 6);
+      expect(reloaded.getConversation("acp-title-1")?.title).toBe("Bedroom");
+      reloaded.close();
+      await reloaded.flush();
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 25 });
     }
   });
 });

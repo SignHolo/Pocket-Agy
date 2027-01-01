@@ -10,6 +10,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
@@ -18,6 +19,8 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.pocketagy.app.MainActivity
 import com.pocketagy.app.R
+import com.pocketagy.app.core.akagi.AkagiMicroTaskRunner
+import com.pocketagy.app.core.akagi.AkagiTimerEngine
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.network.SocketState
 import com.pocketagy.app.core.storage.SettingsStore
@@ -47,12 +50,19 @@ class AgentMonitorService : Service() {
     @Inject
     lateinit var settingsStore: SettingsStore
 
+    @Inject
+    lateinit var akagiTimerEngine: AkagiTimerEngine
+
+    @Inject
+    lateinit var microTaskRunner: AkagiMicroTaskRunner
+
     // Single-threaded dispatcher confines mutable AgentMonitorTracker & idleStopJob cleanly
     private val trackerDispatcher = Dispatchers.IO.limitedParallelism(1)
     private val serviceScope = CoroutineScope(SupervisorJob() + trackerDispatcher)
     private val tracker = AgentMonitorTracker()
     private val recentAlertTimestamps = mutableMapOf<String, Long>()
     private var idleStopJob: Job? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var startedMonitoring = false
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -83,23 +93,40 @@ class AgentMonitorService : Service() {
 
         if (!startedMonitoring) {
             startedMonitoring = true
+            acquireWifiLock()
             startObserving()
         }
 
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     override fun onTimeout(startId: Int, fgsType: Int) {
-        stopSelf()
+        // Android 15 6h dataSync foreground quota reached: notify user cleanly and re-arm timer alarms
+        val notice = NotificationCompat.Builder(this, CHANNEL_ALERTS)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle("Background monitor paused")
+            .setContentText("Android reached its 6h background sync cap. Tap to resume live monitoring.")
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setAutoCancel(true)
+            .setContentIntent(createLaunchIntent(null))
+            .build()
+        notifySafely(TIMEOUT_NOTIFICATION_ID, notice)
+        serviceScope.launch {
+            runCatching { microTaskRunner.rescheduleNextAlarm() }
+            releaseWifiLock()
+            stopSelf(startId)
+        }
     }
 
     override fun onDestroy() {
         idleStopJob?.cancel()
+        releaseWifiLock()
         serviceScope.cancel()
         super.onDestroy()
     }
 
     private fun startObserving() {
+        akagiTimerEngine.start()
         serviceScope.launch {
             repository.startSocket()
         }
@@ -284,14 +311,42 @@ class AgentMonitorService : Service() {
         manager.createNotificationChannel(alertsChannel)
     }
 
+    @Suppress("DEPRECATION")
+    private fun acquireWifiLock() {
+        if (wifiLock?.isHeld == true) return
+        runCatching {
+            val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                ?: return
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager.createWifiLock(mode, "pocketagy:AgentMonitorWifi").apply {
+                setReferenceCounted(false)
+                acquire()
+            }
+        }
+    }
+
+    private fun releaseWifiLock() {
+        runCatching {
+            wifiLock?.let { lock ->
+                if (lock.isHeld) lock.release()
+            }
+        }
+        wifiLock = null
+    }
+
     companion object {
         const val EXTRA_CONVERSATION_ID = "com.pocketagy.app.extra.CONVERSATION_ID"
         private const val CHANNEL_MONITOR = "pocket_agy_monitor"
         private const val CHANNEL_ALERTS = "pocket_agy_alerts"
         private const val ONGOING_NOTIFICATION_ID = 4101
+        private const val TIMEOUT_NOTIFICATION_ID = 4102
         private const val ALERT_NOTIFICATION_BASE_ID = 4200
         private const val FALLBACK_POLL_INTERVAL_MS = 30_000L
-        private const val IDLE_GRACE_MS = 5_000L
+        private const val IDLE_GRACE_MS = 25_000L
         private const val ALERT_DEDUP_WINDOW_MS = 10_000L
         private const val ACTION_STOP = "com.pocketagy.app.action.STOP_MONITOR"
 

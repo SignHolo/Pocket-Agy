@@ -218,8 +218,8 @@ export class ConversationServiceClient {
     this.baseUrl = buildBaseUrl(options.lsAddress);
     this.csrfToken = options.csrfToken;
     this.fetchImpl = options.fetchImpl ?? fetch;
-    this.timeoutMs = options.timeoutMs ?? 15_000;
-    this.listTimeoutMs = options.listTimeoutMs ?? options.timeoutMs ?? 45_000;
+    this.timeoutMs = options.timeoutMs ?? 30_000;
+    this.listTimeoutMs = options.listTimeoutMs ?? options.timeoutMs ?? 120_000;
   }
 
   public async listConversations(
@@ -249,12 +249,55 @@ export class ConversationServiceClient {
       "ListConversations",
       body,
     );
-    const conversations = (res.conversations ?? []).map(mapConversationToSummary);
+    const rawItems = res.conversations ?? [];
+    // When listing top-level conversations, omit agent-started child/subagent sessions
+    // so subagents stay organized under their parent session's Inspector rather than cluttering the sidebar.
+    const filteredRaw =
+      input.parentConversationId === undefined
+        ? rawItems.filter((raw) => !nonEmptyStringOrNull(raw.metadata?.parentConversationId))
+        : rawItems;
+    const conversations = filteredRaw.map(mapConversationToSummary);
     const nextPageToken = nonEmptyStringOrNull(res.nextPageToken);
     return { conversations, nextPageToken };
   }
 
+  /**
+   * Lists direct child/subagent conversations spawned by a parent conversation.
+   */
+  public async listChildConversations(
+    parentConversationId: string,
+  ): Promise<ConversationSummary[]> {
+    if (!parentConversationId.trim()) {
+      return [];
+    }
+    const { conversations } = await this.listConversations({
+      parentConversationId,
+      includeArchived: true,
+      pageSize: 50,
+    });
+    return conversations;
+  }
+
   public async getConversation(conversationId: string): Promise<ConversationSummary> {
+    const raw = await this.getRawConversation(conversationId);
+    return mapConversationToSummary(raw);
+  }
+
+  /**
+   * Fetches a conversation only if it is a top-level interactive session
+   * (omitting agent-started child/subagent sessions that carry `parentConversationId`).
+   */
+  public async getTopLevelConversation(
+    conversationId: string,
+  ): Promise<ConversationSummary | null> {
+    const raw = await this.getRawConversation(conversationId);
+    if (nonEmptyStringOrNull(raw.metadata?.parentConversationId)) {
+      return null;
+    }
+    return mapConversationToSummary(raw);
+  }
+
+  private async getRawConversation(conversationId: string): Promise<RawConversation> {
     if (!conversationId.trim()) {
       throw new ConversationServiceError(
         "GetConversation",
@@ -265,7 +308,7 @@ export class ConversationServiceClient {
       "GetConversation",
       { conversationId },
     );
-    return mapConversationToSummary(unwrapConversation(res, "GetConversation"));
+    return unwrapConversation(res, "GetConversation");
   }
 
   public async createConversation(

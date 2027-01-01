@@ -1,5 +1,6 @@
 package com.pocketagy.app.ui.chat
 
+import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -35,6 +36,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ViewSidebar
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoAwesome
@@ -46,7 +48,8 @@ import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Star
-import androidx.compose.material.icons.rounded.ViewSidebar
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -54,11 +57,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -81,11 +84,16 @@ import androidx.compose.ui.input.nestedscroll.nestedScroll
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.core.model.ActivityPhase
+import com.pocketagy.app.core.model.ContextUsage
 import com.pocketagy.app.core.model.ConversationSummary
 import com.pocketagy.app.core.model.EngineKind
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.model.ProjectItem
+import com.pocketagy.app.core.model.QueuedMessageItem
 import com.pocketagy.app.core.model.RunState
-import com.pocketagy.app.core.model.ToolCallItem
+import com.pocketagy.app.core.model.StepAttachment
+import com.pocketagy.app.core.model.StepQuoteInput
 import com.pocketagy.app.core.model.TranscriptStep
 import com.pocketagy.app.core.network.SocketState
 import com.pocketagy.app.ui.chat.components.OptimisticUserMessageItem
@@ -103,63 +111,12 @@ import com.pocketagy.app.ui.common.performPocketHaptic
 import com.pocketagy.app.ui.components.WallpaperBackdrop
 import com.pocketagy.app.ui.theme.AcpBadgeAccent
 import com.pocketagy.app.ui.theme.LocalAppearanceConfig
+import com.pocketagy.app.ui.theme.StatusBackgroundTask
 import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
 import com.pocketagy.app.ui.theme.StatusWarning
 import com.pocketagy.app.ui.viewmodel.PendingUserMessage
 import kotlinx.coroutines.launch
-
-private sealed interface ChatDisplayItem {
-    val stableKey: String
-    val contentType: String
-
-    data class SingleStep(val step: TranscriptStep) : ChatDisplayItem {
-        override val stableKey: String = "step_${step.stepIndex}"
-        override val contentType: String = step.role.lowercase()
-    }
-
-    data class ToolBatch(
-        val firstStepIndex: Int,
-        val toolCalls: List<ToolCallItem>,
-    ) : ChatDisplayItem {
-        override val stableKey: String = "tool_batch_$firstStepIndex"
-        override val contentType: String = "tool_batch"
-    }
-}
-
-private fun groupTranscriptForDisplay(steps: List<TranscriptStep>): List<ChatDisplayItem> {
-    if (steps.isEmpty()) return emptyList()
-    val result = ArrayList<ChatDisplayItem>(steps.size)
-    var i = 0
-    while (i < steps.size) {
-        val current = steps[i]
-        if (isToolOnlyStep(current)) {
-            val batchCalls = mutableListOf<ToolCallItem>()
-            val firstIdx = current.stepIndex
-            var j = i
-            while (j < steps.size && isToolOnlyStep(steps[j])) {
-                batchCalls.addAll(steps[j].toolCalls)
-                j++
-            }
-            if (j - i >= 2 || batchCalls.size >= 3) {
-                result.add(ChatDisplayItem.ToolBatch(firstStepIndex = firstIdx, toolCalls = batchCalls))
-            } else {
-                result.add(ChatDisplayItem.SingleStep(current))
-            }
-            i = j
-        } else {
-            result.add(ChatDisplayItem.SingleStep(current))
-            i++
-        }
-    }
-    return result
-}
-
-private fun isToolOnlyStep(step: TranscriptStep): Boolean =
-    !step.role.equals("user", ignoreCase = true) &&
-        step.toolCalls.isNotEmpty() &&
-        step.content.isNullOrBlank() &&
-        step.thinking.isNullOrBlank()
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
@@ -174,9 +131,19 @@ fun ChatScreen(
     socketState: SocketState,
     isOnline: Boolean,
     hasAnyRunning: Boolean,
+    activityPhase: ActivityPhase = ActivityPhase.IDLE,
+    activeBackgroundTaskCount: Int = 0,
+    permissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
+    isPermissionModeFromSettings: Boolean = true,
+    contextUsage: ContextUsage? = null,
+    queuedMessages: List<QueuedMessageItem> = emptyList(),
+    draftQuotes: List<StepQuoteInput> = emptyList(),
     awaitingDesktopInput: Boolean,
     isPendingTurn: Boolean,
     steps: List<TranscriptStep>,
+    displayItems: List<ChatDisplayItem>? = null,
+    hasOlderSteps: Boolean = false,
+    isLoadingOlder: Boolean = false,
     streamingStep: TranscriptStep?,
     pendingMessages: List<PendingUserMessage>,
     isLoadingTranscript: Boolean,
@@ -189,6 +156,7 @@ fun ChatScreen(
     isRefreshingModels: Boolean = false,
     selectedModelId: String?,
     selectedEffort: EffortLevel?,
+    scrollToOpenKeyboard: Boolean = false,
     snackbarMessage: String?,
     onDraftChange: (String) -> Unit,
     onRemoveAttachment: (String) -> Unit = {},
@@ -201,11 +169,24 @@ fun ChatScreen(
     onOpenOverview: () -> Unit,
     onNewConversation: () -> Unit,
     onSendPrompt: () -> Unit,
+    onSendDelayed: (Int) -> Unit = {},
+    onSendQueuedNow: (String) -> Unit = {},
+    onEditQueued: (QueuedMessageItem) -> Unit = {},
+    onCancelQueued: (String) -> Unit = {},
+    onSelectPermissionMode: (PermissionMode) -> Unit = {},
+    onRemoveDraftQuote: (Int) -> Unit = {},
+    onQuoteText: (String) -> Unit = {},
+    onRollbackStep: (TranscriptStep) -> Unit = {},
+    onEditFollowUp: (String) -> Unit = {},
+    loadConversationMediaBitmap: suspend (String, String) -> Bitmap? = { _, _ -> null },
+    onOpenAttachmentLightbox: (String, StepAttachment) -> Unit = { _, _ -> },
+    onOpenLocalImageLightbox: (String, String) -> Unit = { _, _ -> },
     onCancelTurn: () -> Unit,
     onAttachStub: () -> Unit,
     onMicStub: () -> Unit,
     onOpenArtifact: (String) -> Unit,
     onOpenFileLink: (String) -> Unit = {},
+    onLoadOlderMessages: () -> Unit = {},
     onRetryPendingMessage: (String) -> Unit = {},
     onEditFailedMessage: (String) -> Unit = {},
     onDismissPendingMessage: (String) -> Unit = {},
@@ -223,26 +204,38 @@ fun ChatScreen(
         projects.firstOrNull { it.id == effectiveProjectId }?.name ?: "All Workspaces"
     }
     val effectiveEngine = activeConversation?.engine ?: selectedEngine
-    val isTurnActive = activeConversation?.runState == RunState.RUNNING ||
-        activeConversation?.runState == RunState.CANCELLING ||
+    val effectivePhase = when {
+        activityPhase != ActivityPhase.IDLE -> activityPhase
+        activeConversation?.activityPhase != null -> activeConversation.activityPhase
+        activeConversation?.runState == RunState.RUNNING || activeConversation?.runState == RunState.CANCELLING ->
+            ActivityPhase.FOREGROUND_BUSY
+        else -> ActivityPhase.IDLE
+    }
+    val effectiveBackgroundTaskCount = maxOf(
+        activeBackgroundTaskCount,
+        activeConversation?.activeBackgroundTaskCount ?: 0,
+    )
+    val isForegroundBusy = effectivePhase == ActivityPhase.FOREGROUND_BUSY ||
         streamingStep != null ||
-        isPendingTurn ||
-        isSending
+        (effectivePhase != ActivityPhase.BACKGROUND_ONLY && (isPendingTurn || isSending))
+    val isTurnActive = isForegroundBusy
 
     var statusStripDismissed by remember(
         activeConversationId,
         awaitingDesktopInput,
+        effectivePhase,
         activeConversation?.runState,
         isPendingTurn,
     ) {
         mutableStateOf(false)
     }
 
-    val displayItems = remember(steps) { groupTranscriptForDisplay(steps) }
+    val resolvedDisplayItems = displayItems
+        ?: remember(steps) { TranscriptDisplayNormalizer.buildDisplayItems(steps) }
     val showPendingThinkingIndicator = isTurnActive &&
         streamingStep == null &&
-        (displayItems.isNotEmpty() || pendingMessages.isNotEmpty())
-    val hasCanvasContent = displayItems.isNotEmpty() ||
+        (resolvedDisplayItems.isNotEmpty() || pendingMessages.isNotEmpty())
+    val hasCanvasContent = resolvedDisplayItems.isNotEmpty() ||
         pendingMessages.isNotEmpty() ||
         streamingStep != null
 
@@ -290,7 +283,7 @@ fun ChatScreen(
     }
 
     // Snap cleanly to bottom when switching to a different conversation once items appear
-    LaunchedEffect(activeConversationId, displayItems.isNotEmpty()) {
+    LaunchedEffect(activeConversationId, resolvedDisplayItems.isNotEmpty()) {
         val total = listState.layoutInfo.totalItemsCount
         if (activeConversationId != null && total > 0 && autoFollowPinned) {
             listState.scrollToItem(total - 1, scrollOffset = 100_000)
@@ -313,7 +306,7 @@ fun ChatScreen(
         (streamingStep?.thinking?.length ?: 0) +
         (streamingStep?.toolCalls?.size ?: 0) * 10_000
     LaunchedEffect(
-        displayItems.size,
+        resolvedDisplayItems.size,
         streamingTickKey,
         showPendingThinkingIndicator,
         autoFollowPinned,
@@ -369,7 +362,7 @@ fun ChatScreen(
                 TopAppBar(
                     colors = TopAppBarDefaults.topAppBarColors(
                         containerColor = if (hasWallpaper) {
-                            MaterialTheme.colorScheme.background.copy(alpha = 0.56f)
+                            MaterialTheme.colorScheme.background.copy(alpha = 0.72f)
                         } else {
                             MaterialTheme.colorScheme.background
                         },
@@ -454,49 +447,62 @@ fun ChatScreen(
                         }
                     },
                     actions = {
-                        IconButton(onClick = onOpenOverview) {
-                            Box(contentAlignment = Alignment.Center) {
-                                Icon(
-                                    imageVector = Icons.Rounded.ViewSidebar,
-                                    contentDescription = "Overview Sheet",
-                                )
-                                if (artifactCount > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .size(7.dp)
-                                            .clip(CircleShape)
-                                            .background(MaterialTheme.colorScheme.primary),
+                        if (activeConversationId != null || hasCanvasContent) {
+                            IconButton(onClick = onOpenOverview) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ViewSidebar,
+                                        contentDescription = "Overview Sheet",
                                     )
+                                    val activeSubagents = activeConversation?.activeSubagentCount ?: 0
+                                    if (effectiveBackgroundTaskCount > 0 || activeSubagents > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .padding(top = 1.dp, end = 1.dp),
+                                        ) {
+                                            PulsingDot(color = StatusBackgroundTask)
+                                        }
+                                    } else if (artifactCount > 0) {
+                                        Box(
+                                            modifier = Modifier
+                                                .align(Alignment.TopEnd)
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.primary),
+                                        )
+                                    }
                                 }
                             }
-                        }
-                        IconButton(onClick = onNewConversation) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "New Chat",
-                            )
+                            IconButton(onClick = onNewConversation) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Add,
+                                    contentDescription = "New Chat",
+                                )
+                            }
                         }
                     },
                 )
             },
             bottomBar = {
                 Column(modifier = Modifier.fillMaxWidth()) {
+                    val canStop = activeConversation?.capabilities?.canCancelTurn
+                        ?: (effectiveEngine == EngineKind.ACP)
+
                     AnimatedVisibility(
-                        visible = (isTurnActive || awaitingDesktopInput) && !statusStripDismissed,
+                        visible = (isForegroundBusy || awaitingDesktopInput) && !statusStripDismissed,
                         enter = fadeIn(),
                         exit = fadeOut(),
                     ) {
                         LiveStatusStrip(
                             awaitingDesktopInput = awaitingDesktopInput,
                             isCancelling = activeConversation?.runState == RunState.CANCELLING,
+                            canStop = isForegroundBusy && canStop,
                             hostLabel = hostLabel,
+                            onStop = onCancelTurn,
                             onDismiss = { statusStripDismissed = true },
                         )
                     }
-
-                    val canStop = activeConversation?.capabilities?.canCancelTurn
-                        ?: (effectiveEngine == EngineKind.ACP)
 
                     PillComposer(
                         value = draft,
@@ -507,7 +513,7 @@ fun ChatScreen(
                             "Message Interactive ACP…"
                         },
                         selectedModelLabel = selectedModelLabel,
-                        isTurnActive = isTurnActive,
+                        isTurnActive = isForegroundBusy,
                         canStop = canStop,
                         enabled = true,
                         slashCommands = DefaultSlashCommands,
@@ -519,6 +525,19 @@ fun ChatScreen(
                         attachments = attachments,
                         onRemoveAttachment = onRemoveAttachment,
                         isListeningVoice = isListeningVoice,
+                        isAcpEngine = effectiveEngine == EngineKind.ACP,
+                        canScheduleDelayed = activeConversationId != null,
+                        permissionMode = permissionMode,
+                        isPermissionModeFromSettings = isPermissionModeFromSettings,
+                        contextUsage = contextUsage ?: activeConversation?.contextUsage,
+                        queuedMessages = queuedMessages,
+                        draftQuotes = draftQuotes,
+                        onSendDelayed = onSendDelayed,
+                        onSendQueuedNow = onSendQueuedNow,
+                        onEditQueued = onEditQueued,
+                        onCancelQueued = onCancelQueued,
+                        onSelectPermissionMode = onSelectPermissionMode,
+                        onRemoveDraftQuote = onRemoveDraftQuote,
                     )
                 }
             },
@@ -567,13 +586,43 @@ fun ChatScreen(
                             state = listState,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .imeNestedScroll()
+                                .then(if (scrollToOpenKeyboard) Modifier.imeNestedScroll() else Modifier)
                                 .nestedScroll(userScrollDetector),
                             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
                             verticalArrangement = Arrangement.spacedBy(appearance.messageDensity.stepSpacingDp.dp),
                         ) {
+                            if (hasOlderSteps) {
+                                item(
+                                    key = "load_older_messages",
+                                    contentType = "load_older",
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(vertical = 4.dp),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        TextButton(
+                                            onClick = onLoadOlderMessages,
+                                            enabled = !isLoadingOlder,
+                                        ) {
+                                            if (isLoadingOlder) {
+                                                CircularProgressIndicator(
+                                                    strokeWidth = 1.8.dp,
+                                                    modifier = Modifier.size(14.dp),
+                                                )
+                                                Spacer(modifier = Modifier.width(8.dp))
+                                                Text("Loading earlier messages…")
+                                            } else {
+                                                Text("Load earlier messages")
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
                             items(
-                                items = displayItems,
+                                items = resolvedDisplayItems,
                                 key = { it.stableKey },
                                 contentType = { it.contentType },
                             ) { item ->
@@ -585,10 +634,17 @@ fun ChatScreen(
                                             item.step.role.equals("assistant", ignoreCase = true)
                                         TranscriptStepItem(
                                             step = item.step,
+                                            conversationId = activeConversationId,
                                             isStreaming = isStepStreaming,
+                                            showActionBar = !item.isIntermediateNarration,
                                             modelLabelResolver = modelLabelLookup,
                                             onOpenArtifact = onOpenArtifact,
                                             onOpenFileLink = onOpenFileLink,
+                                            onQuoteText = onQuoteText,
+                                            onRollbackStep = onRollbackStep,
+                                            onEditFollowUp = onEditFollowUp,
+                                            loadMediaBitmap = loadConversationMediaBitmap,
+                                            onOpenAttachmentLightbox = onOpenAttachmentLightbox,
                                         )
                                     }
 
@@ -611,6 +667,7 @@ fun ChatScreen(
                                     onRetry = { onRetryPendingMessage(pending.localId) },
                                     onEdit = { onEditFailedMessage(pending.localId) },
                                     onDismiss = { onDismissPendingMessage(pending.localId) },
+                                    onOpenLocalImage = onOpenLocalImageLightbox,
                                 )
                             }
 
@@ -621,10 +678,12 @@ fun ChatScreen(
                                 ) {
                                     TranscriptStepItem(
                                         step = streamingStep,
+                                        conversationId = activeConversationId,
                                         isStreaming = true,
                                         modelLabelResolver = modelLabelLookup,
                                         onOpenArtifact = onOpenArtifact,
                                         onOpenFileLink = onOpenFileLink,
+                                        onQuoteText = onQuoteText,
                                     )
                                 }
                             } else if (showPendingThinkingIndicator) {
@@ -642,10 +701,10 @@ fun ChatScreen(
                             enter = fadeIn() + scaleIn(initialScale = 0.85f),
                             exit = fadeOut() + scaleOut(targetScale = 0.85f),
                             modifier = Modifier
-                                .align(Alignment.BottomEnd)
-                                .padding(end = 16.dp, bottom = 14.dp),
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 10.dp),
                         ) {
-                            SmallFloatingActionButton(
+                            Surface(
                                 onClick = {
                                     view.performPocketHaptic(HapticCue.TICK)
                                     autoFollowPinned = true
@@ -657,13 +716,19 @@ fun ChatScreen(
                                     }
                                 },
                                 shape = CircleShape,
-                                containerColor = MaterialTheme.colorScheme.surfaceVariant,
+                                color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
                                 contentColor = MaterialTheme.colorScheme.onSurface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                                shadowElevation = 4.dp,
+                                modifier = Modifier.size(36.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.KeyboardArrowDown,
-                                    contentDescription = "Scroll to bottom",
-                                )
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.KeyboardArrowDown,
+                                        contentDescription = "Scroll to bottom",
+                                        modifier = Modifier.size(20.dp),
+                                    )
+                                }
                             }
                         }
                     }
@@ -765,7 +830,9 @@ private fun TranscriptLoadingSkeleton(modifier: Modifier = Modifier) {
 private fun LiveStatusStrip(
     awaitingDesktopInput: Boolean,
     isCancelling: Boolean,
+    canStop: Boolean,
     hostLabel: String,
+    onStop: () -> Unit,
     onDismiss: () -> Unit,
 ) {
     val accentColor = if (awaitingDesktopInput) StatusWarning else StatusRunning
@@ -793,7 +860,7 @@ private fun LiveStatusStrip(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween,
         ) {
@@ -810,6 +877,33 @@ private fun LiveStatusStrip(
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (canStop && !isCancelling) {
+                Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = StatusError.copy(alpha = 0.14f),
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(999.dp))
+                        .clickable(onClick = onStop),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Stop,
+                            contentDescription = "Stop turn",
+                            tint = StatusError,
+                            modifier = Modifier.size(13.dp),
+                        )
+                        Text(
+                            text = "Stop",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = StatusError,
+                        )
+                    }
+                }
             }
             IconButton(
                 onClick = onDismiss,

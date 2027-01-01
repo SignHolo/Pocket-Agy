@@ -112,6 +112,7 @@ export class AcpClient {
   private notificationHandler: AcpNotificationHandler | null = null;
   private serverRequestHandler: AcpServerRequestHandler | null = null;
   private closeHandler: AcpCloseHandler | null = null;
+  private sessionForkSupported = false;
 
   public constructor(transportFactory?: AcpTransportFactory) {
     this.transportFactory =
@@ -128,6 +129,14 @@ export class AcpClient {
 
   public setCloseHandler(handler: AcpCloseHandler | null): void {
     this.closeHandler = handler;
+  }
+
+  public isConnected(): boolean {
+    return this.transport !== null || this.initPromise !== null;
+  }
+
+  public supportsSessionFork(): boolean {
+    return this.sessionForkSupported;
   }
 
   public async ensureInitialized(): Promise<void> {
@@ -157,7 +166,7 @@ export class AcpClient {
         );
       });
 
-      await this.requestRaw("initialize", {
+      const initResult = await this.requestRaw<Record<string, unknown>>("initialize", {
         protocolVersion: 1,
         clientCapabilities: {},
         clientInfo: {
@@ -165,6 +174,17 @@ export class AcpClient {
           version: "0.1.0",
         },
       });
+      const agentCaps =
+        initResult && typeof initResult.agentCapabilities === "object" && initResult.agentCapabilities !== null
+          ? (initResult.agentCapabilities as Record<string, unknown>)
+          : null;
+      const sessionCaps =
+        agentCaps &&
+        typeof (agentCaps.sessionCapabilities ?? agentCaps.session_capabilities) === "object" &&
+        (agentCaps.sessionCapabilities ?? agentCaps.session_capabilities) !== null
+          ? ((agentCaps.sessionCapabilities ?? agentCaps.session_capabilities) as Record<string, unknown>)
+          : null;
+      this.sessionForkSupported = Boolean(sessionCaps && "fork" in sessionCaps);
     })().catch((err) => {
       this.close();
       throw err;
@@ -219,6 +239,7 @@ export class AcpClient {
     const active = this.transport;
     this.transport = null;
     this.initPromise = null;
+    this.sessionForkSupported = false;
     this.lineBuffer = "";
     this.rejectAllPending(new Error("ACP client closed."));
     try {

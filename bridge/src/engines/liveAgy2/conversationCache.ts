@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import fsSync from "node:fs";
 import fs from "node:fs/promises";
 import path from "node:path";
 import type { ConversationSummary } from "../types.js";
@@ -14,12 +15,14 @@ export interface ConversationDeltaEvent {
 
 export interface ConversationCacheOptions {
   readonly cacheFilePath: string;
+  readonly brainDir?: string | undefined;
   readonly pageSize?: number | undefined;
   readonly maxPages?: number | undefined;
   readonly staleAfterMs?: number | undefined;
   readonly backgroundIntervalMs?: number | undefined;
   readonly deepRefreshIntervalMs?: number | undefined;
   readonly saveDebounceMs?: number | undefined;
+  readonly hasActiveClients?: (() => boolean) | undefined;
   readonly onDelta?: ((delta: ConversationDeltaEvent) => void) | undefined;
   readonly onLog?:
     | ((level: "info" | "warn", msg: string, meta?: Record<string, unknown>) => void)
@@ -32,13 +35,19 @@ interface DiskSnapshot {
 }
 
 const DEFAULT_PAGE_SIZE = 20;
-const DEFAULT_MAX_PAGES = 8;
-const DEFAULT_STALE_AFTER_MS = 15_000;
-const DEFAULT_BACKGROUND_INTERVAL_MS = 25_000;
-const DEFAULT_DEEP_REFRESH_INTERVAL_MS = 10 * 60_000;
+const DEFAULT_MAX_PAGES = 4;
+const DEFAULT_STALE_AFTER_MS = 60_000;
+const DEFAULT_BACKGROUND_INTERVAL_MS = 90_000;
+const DEFAULT_RUNNING_RECONCILE_INTERVAL_MS = 12_000;
+const MAX_RUNNING_RECONCILE_PER_TICK = 4;
+const MAX_RECENT_BRAIN_DISCOVERY = 8;
+const MAX_BRAIN_STAT_CONCURRENCY = 8;
+const BRAIN_FALLBACK_SCAN_EVERY_TICKS = 5;
+const DEFAULT_DEEP_REFRESH_INTERVAL_MS = 20 * 60_000;
 const DEFAULT_SAVE_DEBOUNCE_MS = 2_000;
 const TOMBSTONE_TTL_MS = 5 * 60_000;
 const LOCAL_CURSOR_PREFIX = "cache:";
+const UUID_CONVO_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 function summariesEqual(a: ConversationSummary | undefined, b: ConversationSummary): boolean {
   if (!a) {
@@ -72,6 +81,7 @@ function summariesEqual(a: ConversationSummary | undefined, b: ConversationSumma
  */
 export class ConversationCache {
   private readonly cacheFilePath: string;
+  private readonly brainDir: string | undefined;
   private readonly pageSize: number;
   private readonly maxPages: number;
   private readonly staleAfterMs: number;
@@ -83,19 +93,29 @@ export class ConversationCache {
     | ((level: "info" | "warn", msg: string, meta?: Record<string, unknown>) => void)
     | undefined;
 
-  private itemsById = new Map<string, ConversationSummary>();
+  private readonly itemsById = new Map<string, ConversationSummary>();
   private readonly localMutatedAtById = new Map<string, number>();
   private readonly deletedTombstones = new Map<string, number>();
+  private readonly brainCheckedMtimeById = new Map<string, number>();
+  private readonly dirtyBrainIds = new Set<string>();
+  private hasActiveClientsFn: () => boolean;
+  private brainWatcher: fsSync.FSWatcher | null = null;
+  private brainInitialScanDone = false;
+  private reconcileTickCount = 0;
+  private reachedEndOnLastDeepSweep = false;
 
   private lastRefreshedAtMs = 0;
   private lastDeepRefreshedAtMs = 0;
   private hasLoadedAny = false;
   private lastError: unknown = null;
+  private consecutiveListFailures = 0;
 
   private activeRefreshPromise: Promise<void> | null = null;
   private activeHeadRefreshPromise: Promise<void> | null = null;
   private activeFirstPagePromise: Promise<void> | null = null;
   private intervalTimer: NodeJS.Timeout | null = null;
+  private runningReconcileTimer: NodeJS.Timeout | null = null;
+  private runningReconcileInFlight = false;
   private saveDebounceTimer: NodeJS.Timeout | null = null;
   private diskDirty = false;
   private writeQueue: Promise<void> = Promise.resolve();
@@ -106,6 +126,7 @@ export class ConversationCache {
     options: ConversationCacheOptions,
   ) {
     this.cacheFilePath = options.cacheFilePath;
+    this.brainDir = options.brainDir;
     this.pageSize = options.pageSize ?? DEFAULT_PAGE_SIZE;
     this.maxPages = options.maxPages ?? DEFAULT_MAX_PAGES;
     this.staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
@@ -114,10 +135,19 @@ export class ConversationCache {
     this.deepRefreshIntervalMs =
       options.deepRefreshIntervalMs ?? DEFAULT_DEEP_REFRESH_INTERVAL_MS;
     this.saveDebounceMs = options.saveDebounceMs ?? DEFAULT_SAVE_DEBOUNCE_MS;
+    this.hasActiveClientsFn = options.hasActiveClients ?? (() => true);
     if (options.onDelta) {
       this.deltaListeners.add(options.onDelta);
     }
     this.onLog = options.onLog;
+  }
+
+  public setHasActiveClientsProvider(fn: () => boolean): void {
+    this.hasActiveClientsFn = fn;
+  }
+
+  public isCompleteActiveSnapshot(): boolean {
+    return this.reachedEndOnLastDeepSweep;
   }
 
   public onDelta(listener: (delta: ConversationDeltaEvent) => void): () => void {
@@ -144,7 +174,10 @@ export class ConversationCache {
           }
         }
         if (nextMap.size > 0) {
-          this.itemsById = nextMap;
+          this.itemsById.clear();
+          for (const [k, v] of nextMap) {
+            this.itemsById.set(k, v);
+          }
           this.hasLoadedAny = true;
           this.lastRefreshedAtMs =
             typeof parsed.updatedAtMs === "number" ? parsed.updatedAtMs : 0;
@@ -160,35 +193,272 @@ export class ConversationCache {
 
   public startBackgroundSync(): void {
     this.stopped = false;
-    // Initial cold/warm deep sweep to fill full workspace history once
-    void this.triggerBackgroundRefresh();
-    if (this.intervalTimer === null) {
-      this.intervalTimer = setInterval(() => {
+    this.startBrainWatcher();
+    // Fast targeted sync of recently modified brain conversations via lightweight single-ID GetConversation
+    // first so today's Desktop sessions appear immediately without waiting for a heavy ListConversations scan.
+    void this.reconcileRunningAndRecent().finally(() => {
+      if (this.stopped) return;
+      if (this.hasLoadedAny) {
+        this.lastDeepRefreshedAtMs = Date.now();
+        void this.triggerHeadRefresh().finally(() => this.scheduleNextListCycle());
+      } else {
+        void this.triggerBackgroundRefresh().finally(() => this.scheduleNextListCycle());
+      }
+    });
+
+    if (this.runningReconcileTimer === null) {
+      this.runningReconcileTimer = setInterval(() => {
         if (this.stopped) {
           return;
         }
-        const deepDue =
-          this.lastDeepRefreshedAtMs === 0 ||
-          Date.now() - this.lastDeepRefreshedAtMs >= this.deepRefreshIntervalMs;
-        if (deepDue) {
-          void this.triggerBackgroundRefresh();
-        } else {
-          void this.triggerHeadRefresh();
+        if (!this.hasActiveClientsFn() && !this.hasAnyRunningConversation()) {
+          return;
         }
-      }, this.backgroundIntervalMs);
-      this.intervalTimer.unref();
+        void this.reconcileRunningAndRecent();
+      }, DEFAULT_RUNNING_RECONCILE_INTERVAL_MS);
+      this.runningReconcileTimer.unref();
     }
+  }
+
+  private hasAnyRunningConversation(): boolean {
+    for (const item of this.itemsById.values()) {
+      if (
+        item.runState === "RUN_STATE_RUNNING" ||
+        item.runState === "RUN_STATE_CANCELLING"
+      ) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private startBrainWatcher(): void {
+    if (!this.brainDir || this.brainWatcher !== null) {
+      return;
+    }
+    try {
+      if (!fsSync.existsSync(this.brainDir)) {
+        return;
+      }
+      const watchOptions: fsSync.WatchOptions =
+        process.platform === "win32" || process.platform === "darwin"
+          ? { persistent: false, recursive: true }
+          : { persistent: false };
+      this.brainWatcher = fsSync.watch(
+        this.brainDir,
+        watchOptions,
+        (_eventType, filename) => {
+          if (this.stopped || !filename) {
+            return;
+          }
+          const topSegment = String(filename).split(/[\\/]+/)[0];
+          if (topSegment && UUID_CONVO_ID_RE.test(topSegment)) {
+            this.dirtyBrainIds.add(topSegment);
+          }
+        },
+      );
+      this.brainWatcher.on("error", () => {
+        this.brainWatcher?.close();
+        this.brainWatcher = null;
+      });
+    } catch {
+      this.brainWatcher = null;
+    }
+  }
+
+  private scheduleNextListCycle(): void {
+    if (this.stopped) {
+      return;
+    }
+    if (this.intervalTimer !== null) {
+      clearTimeout(this.intervalTimer);
+      this.intervalTimer = null;
+    }
+    const backoffMultiplier = Math.min(4, Math.pow(2, this.consecutiveListFailures));
+    const delayMs = this.backgroundIntervalMs * backoffMultiplier;
+    this.intervalTimer = setTimeout(() => {
+      this.intervalTimer = null;
+      if (this.stopped) {
+        return;
+      }
+      const deepDue =
+        this.lastDeepRefreshedAtMs === 0 ||
+        Date.now() - this.lastDeepRefreshedAtMs >= this.deepRefreshIntervalMs;
+      const job = deepDue
+        ? this.triggerBackgroundRefresh()
+        : this.triggerHeadRefresh();
+      void job.finally(() => this.scheduleNextListCycle());
+    }, delayMs);
+    this.intervalTimer.unref();
   }
 
   public stopBackgroundSync(): void {
     this.stopped = true;
     if (this.intervalTimer !== null) {
-      clearInterval(this.intervalTimer);
+      clearTimeout(this.intervalTimer);
       this.intervalTimer = null;
+    }
+    if (this.runningReconcileTimer !== null) {
+      clearInterval(this.runningReconcileTimer);
+      this.runningReconcileTimer = null;
     }
     if (this.saveDebounceTimer !== null) {
       clearTimeout(this.saveDebounceTimer);
       this.saveDebounceTimer = null;
+    }
+    if (this.brainWatcher !== null) {
+      this.brainWatcher.close();
+      this.brainWatcher = null;
+    }
+    this.dirtyBrainIds.clear();
+  }
+
+  /**
+   * Fast single-ID verification using official ConversationService.GetConversation for:
+   * 1) Recently active conversations spotted via read-only `brain/<id>/...transcript.jsonl` mtimes
+   *    (missing from cache or newer than cached `updatedAt`), and
+   * 2) Cached conversations still marked RUNNING/CANCELLING so finished sessions clear promptly.
+   * Runs concurrently with slow ListConversations sweeps and stamps `localMutatedAtById` so
+   * stale sweeps never overwrite fresher `GetConversation` snapshots.
+   */
+  public async reconcileRunningAndRecent(): Promise<void> {
+    if (this.stopped || this.runningReconcileInFlight) {
+      return;
+    }
+
+    this.runningReconcileInFlight = true;
+    this.reconcileTickCount += 1;
+    try {
+      const candidateIds = new Set<string>();
+      const candidateMtimes = new Map<string, number>();
+
+      // 1. Discover recently touched conversation transcripts on disk via fs.watch dirty set
+      //    (cold boot or periodic bounded-concurrency fallback scan of max 8 concurrent stats)
+      if (this.brainDir) {
+        try {
+          const shouldFullScan =
+            !this.brainInitialScanDone ||
+            this.brainWatcher === null ||
+            this.reconcileTickCount % BRAIN_FALLBACK_SCAN_EVERY_TICKS === 0;
+          let dirsToStat: string[];
+          if (shouldFullScan) {
+            const entries = await fs.readdir(this.brainDir, { withFileTypes: true });
+            dirsToStat = entries
+              .filter((e) => e.isDirectory() && UUID_CONVO_ID_RE.test(e.name))
+              .map((e) => e.name);
+            this.brainInitialScanDone = true;
+            this.dirtyBrainIds.clear();
+          } else {
+            dirsToStat = Array.from(this.dirtyBrainIds);
+            this.dirtyBrainIds.clear();
+          }
+
+          if (dirsToStat.length > 0) {
+            const recentDirs: Array<{ id: string; mtimeMs: number }> = [];
+            let cursor = 0;
+            const workerCount = Math.min(MAX_BRAIN_STAT_CONCURRENCY, dirsToStat.length);
+            await Promise.all(
+              Array.from({ length: workerCount }, async () => {
+                while (cursor < dirsToStat.length) {
+                  const id = dirsToStat[cursor]!;
+                  cursor += 1;
+                  const transcriptPath = path.join(
+                    this.brainDir!,
+                    id,
+                    ".system_generated",
+                    "logs",
+                    "transcript.jsonl",
+                  );
+                  try {
+                    const st = await fs.stat(transcriptPath);
+                    recentDirs.push({ id, mtimeMs: st.mtimeMs });
+                  } catch {
+                    // Skip non-transcript brain dirs
+                  }
+                }
+              }),
+            );
+            recentDirs.sort((a, b) => b.mtimeMs - a.mtimeMs);
+            for (const rec of recentDirs.slice(0, MAX_RECENT_BRAIN_DISCOVERY)) {
+              const existing = this.itemsById.get(rec.id);
+              const lastChecked = this.brainCheckedMtimeById.get(rec.id) ?? 0;
+              const cachedUpdatedMs = existing ? Date.parse(existing.updatedAt) || 0 : 0;
+              const needsSync =
+                !existing ||
+                (rec.mtimeMs > cachedUpdatedMs + 2_000 && rec.mtimeMs > lastChecked);
+              if (needsSync) {
+                candidateIds.add(rec.id);
+                candidateMtimes.set(rec.id, rec.mtimeMs);
+              }
+            }
+          }
+        } catch {
+          // Missing brainDir in tests is harmless
+        }
+      }
+
+      // 2. Also verify any cached RUNNING/CANCELLING sessions
+      let runningAdded = 0;
+      for (const item of this.itemsById.values()) {
+        if (item.runState === "RUN_STATE_RUNNING" || item.runState === "RUN_STATE_CANCELLING") {
+          candidateIds.add(item.id);
+          runningAdded += 1;
+          if (runningAdded >= MAX_RUNNING_RECONCILE_PER_TICK) {
+            break;
+          }
+        }
+      }
+
+      if (candidateIds.size === 0) {
+        return;
+      }
+
+      const upserted: ConversationSummary[] = [];
+      for (const id of candidateIds) {
+        if (this.stopped) {
+          break;
+        }
+        try {
+          const fresh =
+            typeof this.client.getTopLevelConversation === "function"
+              ? await this.client.getTopLevelConversation(id)
+              : await this.client.getConversation(id);
+          const mtime = candidateMtimes.get(id);
+          if (mtime !== undefined) {
+            this.brainCheckedMtimeById.set(id, mtime);
+          }
+          if (!fresh) {
+            continue;
+          }
+          const prev = this.itemsById.get(id);
+          if (fresh.archived && !prev) {
+            continue;
+          }
+          if (!summariesEqual(prev, fresh)) {
+            this.itemsById.set(id, fresh);
+            // Guard fresher GetConversation snapshots against in-flight ListConversations sweeps
+            this.localMutatedAtById.set(id, Date.now());
+            upserted.push(fresh);
+          }
+        } catch {
+          // Record checked mtime for 404/deleted subagent conversations so we don't re-probe endlessly
+          const mtime = candidateMtimes.get(id);
+          if (mtime !== undefined) {
+            this.brainCheckedMtimeById.set(id, mtime);
+          }
+        }
+      }
+
+      if (upserted.length > 0 && !this.stopped) {
+        this.hasLoadedAny = true;
+        this.scheduleDiskSave();
+        this.emitDelta({ upserted, deletedIds: [] });
+        this.onLog?.("info", "Synced active/recent conversations via GetConversation", {
+          upserted: upserted.length,
+        });
+      }
+    } finally {
+      this.runningReconcileInFlight = false;
     }
   }
 
@@ -206,11 +476,14 @@ export class ConversationCache {
 
   /**
    * Fast Page-1 refresh that surfaces new/updated Desktop chats without saturating LS
-   * with an 8-page crawl. Runs independently of rare deep backfills.
+   * with a multi-page crawl. Serialized with deep sweeps so LS never sees overlapping ListConversations.
    */
   public triggerHeadRefresh(): Promise<void> {
     if (this.activeHeadRefreshPromise) {
       return this.activeHeadRefreshPromise;
+    }
+    if (this.activeRefreshPromise) {
+      return this.activeRefreshPromise;
     }
 
     const startedAtMs = Date.now();
@@ -239,14 +512,20 @@ export class ConversationCache {
 
         this.hasLoadedAny = true;
         this.lastError = null;
+        this.consecutiveListFailures = 0;
         this.lastRefreshedAtMs = Date.now();
 
         if (upserted.length > 0) {
           this.scheduleDiskSave();
           this.emitDelta({ upserted, deletedIds: [] });
         }
+        this.onLog?.("info", "Conversation cache head refresh complete", {
+          count: this.itemsById.size,
+          upserted: upserted.length,
+        });
       } catch (err) {
         this.lastError = err;
+        this.consecutiveListFailures = Math.min(4, this.consecutiveListFailures + 1);
         this.onLog?.("warn", "Conversation cache head refresh failed", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -323,6 +602,7 @@ export class ConversationCache {
 
           this.hasLoadedAny = true;
           this.lastError = null;
+          this.consecutiveListFailures = 0;
 
           if (pageUpserted.length > 0) {
             this.emitDelta({ upserted: pageUpserted, deletedIds: [] });
@@ -375,7 +655,11 @@ export class ConversationCache {
             }
           }
 
-          this.itemsById = collected;
+          this.itemsById.clear();
+          for (const [k, v] of collected) {
+            this.itemsById.set(k, v);
+          }
+          this.reachedEndOnLastDeepSweep = reachedEnd;
           this.lastRefreshedAtMs = Date.now();
           this.lastDeepRefreshedAtMs = this.lastRefreshedAtMs;
           this.pruneOldTracking();
@@ -393,6 +677,7 @@ export class ConversationCache {
         resolveFirstPage();
       } catch (err) {
         this.lastError = err;
+        this.consecutiveListFailures = Math.min(4, this.consecutiveListFailures + 1);
         this.onLog?.("warn", "Conversation cache refresh failed", {
           error: err instanceof Error ? err.message : String(err),
         });
@@ -431,8 +716,8 @@ export class ConversationCache {
         }
       }
     } else if (isStale) {
-      // Fast Page-1 head refresh even if a deep sweep ran earlier
-      void this.triggerHeadRefresh();
+      // Trigger fast brain+running single-ID reconcile first; periodic scheduler handles ListConversations gently
+      void this.reconcileRunningAndRecent();
     }
 
     const all = Array.from(this.itemsById.values())

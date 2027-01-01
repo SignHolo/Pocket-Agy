@@ -1,10 +1,24 @@
 export type {
+  AgentStepItem,
+  AgentStepStatus,
   ArtifactFileContent,
   ArtifactItem,
+  BackgroundTaskItem,
+  BackgroundTaskKind,
   ConversationOverview,
+  OverviewGitFileItem,
+  OverviewGitSummary,
+  SubagentDetailResponse,
   SubagentOverviewItem,
+  SubagentSource,
+  ToolActivityStats,
+  ToolActivitySummaryItem,
 } from "./liveAgy2/artifactReader.js";
 export type {
+  ContextUsage,
+  StepAttachment,
+  StepQuote,
+  StepQuoteInput,
   ToolCallItem,
   ToolCallStatus,
   TranscriptRole,
@@ -17,6 +31,22 @@ export type RunState =
   | "RUN_STATE_IDLE"
   | "RUN_STATE_RUNNING"
   | "RUN_STATE_CANCELLING";
+
+export type ActivityPhase = "idle" | "foreground_busy" | "background_only";
+
+export type PermissionMode = "request_review" | "auto" | "turbo";
+
+export interface QueuedMessageItem {
+  readonly id: string;
+  readonly conversationId: string;
+  readonly content: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly attachmentCount: number;
+  readonly deliveryMode: "queue" | "delayed";
+  readonly createdAt: string;
+  readonly sendAt: string | null;
+}
 
 export interface EngineCapabilities {
   readonly tokenStreaming: boolean;
@@ -33,6 +63,12 @@ export interface ConversationSummary {
   readonly title: string;
   readonly summary: string | null;
   readonly runState: RunState;
+  readonly activityPhase?: ActivityPhase | undefined;
+  readonly activeBackgroundTaskCount?: number | undefined;
+  readonly activeSubagentCount?: number | undefined;
+  readonly awaitingDesktopInput?: boolean | undefined;
+  readonly permissionMode?: PermissionMode | null | undefined;
+  readonly contextUsage?: import("./liveAgy2/transcriptReader.js").ContextUsage | null | undefined;
   readonly pinned: boolean;
   readonly starred: boolean;
   readonly archived: boolean;

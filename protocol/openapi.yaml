@@ -194,6 +194,30 @@ paths:
         "200":
           description: File content payload
 
+  /api/v1/projects/{projectId}/files/raw:
+    get:
+      summary: Stream raw image or media file bytes inside a registered project (up to 15 MB, secrets excluded)
+      parameters:
+        - name: projectId
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: path
+          in: query
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw media bytes with inferred Content-Type and ETag
+        "304":
+          description: Media unchanged (If-None-Match matched)
+        "400":
+          description: Invalid path, unsupported binary, or file exceeds 15 MB limit
+        "404":
+          description: File not found
+
   /api/v1/projects/{projectId}/diff:
     get:
       summary: Read Git working tree status and unified diffs for a registered project
@@ -297,6 +321,9 @@ paths:
                   nextPageToken:
                     type: string
                     nullable: true
+                  isCompleteSnapshot:
+                    type: boolean
+                    description: True when this response contains the complete active conversation set (unfiltered, unpaginated, and not truncated) so clients may safely prune removed conversations.
     post:
       summary: Create a new conversation (defaults to live_agy2)
       requestBody:
@@ -319,10 +346,16 @@ paths:
                   enum: [low, medium, high, xhigh, max]
                 prompt:
                   type: string
+                permissionMode:
+                  $ref: "#/components/schemas/PermissionMode"
                 attachmentIds:
                   type: array
                   items:
                     type: string
+                quotes:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/StepQuoteInput"
       responses:
         "201":
           description: Conversation created
@@ -425,7 +458,7 @@ paths:
 
   /api/v1/conversations/{conversationId}/messages:
     post:
-      summary: Send a user message into an existing conversation
+      summary: Send, queue, or schedule a delayed user message into an existing conversation
       parameters:
         - $ref: "#/components/parameters/ConversationId"
       requestBody:
@@ -448,9 +481,181 @@ paths:
                   type: array
                   items:
                     type: string
+                deliveryMode:
+                  type: string
+                  enum: [immediate, queue, delayed]
+                  default: immediate
+                delaySeconds:
+                  type: integer
+                  minimum: 5
+                  maximum: 86400
+                quotes:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/StepQuoteInput"
       responses:
         "202":
-          description: Message accepted for dispatch
+          description: Message accepted for immediate dispatch, queueing, or delayed delivery
+
+  /api/v1/conversations/{conversationId}/queue:
+    get:
+      summary: List queued and delayed outbound messages for a conversation
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      responses:
+        "200":
+          description: Queued and delayed message items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversationId, items]
+                properties:
+                  conversationId:
+                    type: string
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/QueuedMessageItem"
+
+  /api/v1/conversations/{conversationId}/queue/{itemId}/send-now:
+    post:
+      summary: Immediately dispatch a queued or delayed message
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "202":
+          description: Queued item dispatched immediately
+        "404":
+          description: Queue item not found
+
+  /api/v1/conversations/{conversationId}/queue/{itemId}:
+    patch:
+      summary: Edit the text content of a pending queued or delayed message
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [content]
+              properties:
+                content:
+                  type: string
+                  minLength: 1
+      responses:
+        "200":
+          description: Updated queue item
+        "404":
+          description: Queue item not found
+    delete:
+      summary: Cancel and remove a pending queued or delayed message
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: itemId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "204":
+          description: Queue item cancelled
+        "404":
+          description: Queue item not found
+
+  /api/v1/conversations/{conversationId}/permissions/mode:
+    patch:
+      summary: Update the active Interactive ACP permission mode (request_review, auto, turbo)
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissionMode]
+              properties:
+                permissionMode:
+                  $ref: "#/components/schemas/PermissionMode"
+      responses:
+        "200":
+          description: Updated conversation summary with persisted permissionMode
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ConversationSummary"
+        "409":
+          description: Engine does not support mobile permission modes
+
+  /api/v1/conversations/{conversationId}/rollback:
+    post:
+      summary: Rewind an Interactive ACP conversation to before a user message using its pre-turn session/fork checkpoint
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [targetStepIndex]
+              properties:
+                targetStepIndex:
+                  type: integer
+                  minimum: 0
+      responses:
+        "200":
+          description: Conversation rewound and unsent text returned
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [conversationId, rolledBackToStepIndex, steps]
+                properties:
+                  conversationId:
+                    type: string
+                  rolledBackToStepIndex:
+                    type: integer
+                  restoredText:
+                    type: string
+                    nullable: true
+                  steps:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/TranscriptStep"
+        "409":
+          description: Rollback unavailable for this engine or step checkpoint expired
+
+  /api/v1/conversations/{conversationId}/media/{mediaId}:
+    get:
+      summary: Stream an authenticated sent or user-uploaded image/file attachment belonging to a conversation
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: mediaId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Raw attachment bytes with Content-Type and ETag
+        "304":
+          description: Attachment unchanged (If-None-Match matched)
+        "404":
+          description: Attachment not found
 
   /api/v1/conversations/{conversationId}/artifacts:
     get:
@@ -517,6 +722,26 @@ paths:
           description: Unauthorized
         "404":
           description: Artifact file not found
+
+  /api/v1/conversations/{conversationId}/subagents/{subagentConversationId}:
+    get:
+      summary: Inspect a child subagent's live transcript, artifacts, and modified files
+      parameters:
+        - $ref: "#/components/parameters/ConversationId"
+        - name: subagentConversationId
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Subagent work detail
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubagentDetailResponse"
+        "404":
+          description: Subagent not found or does not belong to parent conversation
 
   /api/v1/conversations/{conversationId}/cancel:
     post:
@@ -636,6 +861,194 @@ paths:
               schema:
                 $ref: "#/components/schemas/StagedUpload"
 
+  /akagi/pulse:
+    post:
+      summary: Localhost-only Akagi timer command API (timer.set, timer.cancel, timer.move, timer.list)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cmd]
+              properties:
+                cmd:
+                  type: string
+                  enum: [timer.set, timer.cancel, timer.move, timer.list]
+                timer:
+                  type: object
+                id:
+                  type: string
+                room_id:
+                  type: string
+                status:
+                  type: string
+      responses:
+        "200":
+          description: Command applied live or mirror list returned
+        "202":
+          description: Phone disconnected; mutation persisted in bridge outbox
+        "403":
+          description: Non-loopback client, browser CORS origin, or invalid local token
+
+  /akagi/rooms:
+    get:
+      summary: Localhost-only room registry and heartbeat snapshot
+      security: []
+      responses:
+        "200":
+          description: Current rooms.json snapshot
+
+  /akagi/rooms/register:
+    post:
+      summary: Localhost-only register or update a room entry in rooms.json
+      security: []
+      responses:
+        "200":
+          description: Updated room registry
+
+  /akagi/rooms/brief:
+    post:
+      summary: Localhost-only update a room brief in rooms.json
+      security: []
+      responses:
+        "200":
+          description: Updated room registry
+
+  /akagi/rooms/tail:
+    post:
+      summary: Localhost-only write state/last-room-tail.md for a room outside sandbox
+      security: []
+      responses:
+        "200":
+          description: Tail written
+
+  /akagi/rooms/hop:
+    post:
+      summary: Localhost-only room hop (write tail, update rooms.json, move heartbeat timer, send [AKAGI-HOP])
+      security: []
+      responses:
+        "200":
+          description: Hop executed
+
+  /api/v1/akagi/pulse/pending:
+    get:
+      summary: Fetch unacknowledged queued Akagi timer operations from the bridge outbox
+      responses:
+        "200":
+          description: Pending pulse operations
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ops]
+                properties:
+                  ops:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/AkagiPulseOp"
+
+  /api/v1/akagi/pulse/ack:
+    post:
+      summary: Acknowledge applied pulse operations and sync the authoritative phone timer list
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ackedOpIds, timers]
+              properties:
+                ackedOpIds:
+                  type: array
+                  items:
+                    type: string
+                timers:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/AkagiTimer"
+      responses:
+        "200":
+          description: Operations compacted and mirror updated
+
+  /api/v1/akagi/timers/sync:
+    post:
+      summary: Sync the authoritative phone timer snapshot to the bridge mirror
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [timers]
+              properties:
+                timers:
+                  type: array
+                  items:
+                    $ref: "#/components/schemas/AkagiTimer"
+      responses:
+        "200":
+          description: Mirror updated
+
+  /api/v1/akagi/timers/deliver:
+    post:
+      summary: Deliver a due or manually-recovered Akagi timer prompt into its Interactive ACP room
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/AkagiTimerDeliverRequest"
+      responses:
+        "200":
+          description: Delivery outcome (delivered, busy, quota_cooldown, or room_not_found)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AkagiTimerDeliverResponse"
+        "503":
+          description: Transient ACP process unavailable; phone should keep pending and retry
+
+  /api/v1/akagi/rooms:
+    get:
+      summary: Fetch Akagi rooms registry and active heartbeat room metadata for Android UI
+      responses:
+        "200":
+          description: Rooms snapshot
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AkagiRoomsSnapshot"
+
+  /api/v1/akagi/rooms/{roomId}/summon:
+    post:
+      summary: User-initiated Summon Akagi into an Interactive ACP room without moving the heartbeat
+      parameters:
+        - name: roomId
+          in: path
+          required: true
+          schema:
+            type: string
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                tailCount:
+                  type: integer
+                  minimum: 1
+                  maximum: 50
+      responses:
+        "202":
+          description: Summon message dispatched
+        "409":
+          description: Room is not an Interactive ACP session
+
 components:
   securitySchemes:
     bearerAuth:
@@ -659,6 +1072,128 @@ components:
     RunState:
       type: string
       enum: [RUN_STATE_IDLE, RUN_STATE_RUNNING, RUN_STATE_CANCELLING]
+
+    ActivityPhase:
+      type: string
+      enum: [idle, foreground_busy, background_only]
+      default: idle
+
+    PermissionMode:
+      type: string
+      enum: [request_review, auto, turbo]
+      default: request_review
+
+    ContextUsage:
+      type: object
+      required: [usedTokens, maxTokens, fraction]
+      properties:
+        usedTokens:
+          type: integer
+          minimum: 0
+        maxTokens:
+          type: integer
+          minimum: 1
+        fraction:
+          type: number
+          minimum: 0
+          maximum: 1
+
+    StepAttachment:
+      type: object
+      required: [id, fileName, mimeType, mediaId]
+      properties:
+        id:
+          type: string
+        fileName:
+          type: string
+        mimeType:
+          type: string
+        sizeBytes:
+          type: integer
+          nullable: true
+        mediaId:
+          type: string
+
+    StepQuoteInput:
+      type: object
+      required: [text]
+      properties:
+        preview:
+          type: string
+        text:
+          type: string
+
+    StepQuote:
+      type: object
+      required: [index, preview, fullText]
+      properties:
+        index:
+          type: integer
+        preview:
+          type: string
+        fullText:
+          type: string
+
+    QueuedMessageItem:
+      type: object
+      required: [id, conversationId, content, attachmentCount, deliveryMode, createdAt]
+      properties:
+        id:
+          type: string
+        conversationId:
+          type: string
+        content:
+          type: string
+        model:
+          type: string
+          nullable: true
+        effort:
+          type: string
+          nullable: true
+        attachmentCount:
+          type: integer
+        deliveryMode:
+          type: string
+          enum: [queue, delayed]
+        createdAt:
+          type: string
+          format: date-time
+        sendAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    BackgroundTaskItem:
+      type: object
+      required: [id, kind, title, status]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [schedule, cron, daemon, command, subagent]
+        title:
+          type: string
+        status:
+          type: string
+          enum: [running, done, error]
+        summary:
+          type: string
+          nullable: true
+        durationSeconds:
+          type: integer
+          nullable: true
+        cronExpression:
+          type: string
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        firesAt:
+          type: string
+          format: date-time
+          nullable: true
 
     EngineCapabilities:
       type: object
@@ -692,6 +1227,11 @@ components:
         hostMode:
           type: string
           enum: [sidecar, standalone]
+        serverTime:
+          type: string
+          format: date-time
+        serverEpochMs:
+          type: integer
         engines:
           type: object
           required: [liveAgy2Ready, acpReady]
@@ -797,6 +1337,23 @@ components:
           nullable: true
         runState:
           $ref: "#/components/schemas/RunState"
+        activityPhase:
+          $ref: "#/components/schemas/ActivityPhase"
+        activeBackgroundTaskCount:
+          type: integer
+          default: 0
+        activeSubagentCount:
+          type: integer
+          default: 0
+        awaitingDesktopInput:
+          type: boolean
+          default: false
+        permissionMode:
+          $ref: "#/components/schemas/PermissionMode"
+          nullable: true
+        contextUsage:
+          $ref: "#/components/schemas/ContextUsage"
+          nullable: true
         pinned:
           type: boolean
           default: false
@@ -867,6 +1424,17 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/ToolCallItem"
+        attachments:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepAttachment"
+        quotes:
+          type: array
+          items:
+            $ref: "#/components/schemas/StepQuote"
+        canRollback:
+          type: boolean
+          default: false
 
     ArtifactItem:
       type: object
@@ -885,6 +1453,170 @@ components:
           type: string
           format: date-time
 
+    SubagentItem:
+      type: object
+      required: [id, role, status]
+      properties:
+        id:
+          type: string
+        role:
+          type: string
+        status:
+          type: string
+        typeName:
+          type: string
+          nullable: true
+        conversationId:
+          type: string
+          nullable: true
+        model:
+          type: string
+          nullable: true
+        promptPreview:
+          type: string
+          nullable: true
+        resultPreview:
+          type: string
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+        source:
+          type: string
+          enum: [live_child, tool_call, swarm, workflow]
+        artifactCount:
+          type: integer
+          default: 0
+        stepCount:
+          type: integer
+          default: 0
+
+    AgentStepItem:
+      type: object
+      required: [title, status]
+      properties:
+        title:
+          type: string
+        status:
+          type: string
+          enum: [pending, in_progress, done, skipped, failed]
+
+    ToolActivitySummaryItem:
+      type: object
+      required: [name, status]
+      properties:
+        id:
+          type: string
+          nullable: true
+        name:
+          type: string
+        status:
+          type: string
+          enum: [running, done, error]
+        summary:
+          type: string
+          nullable: true
+        createdAt:
+          type: string
+          format: date-time
+          nullable: true
+        errorPreview:
+          type: string
+          nullable: true
+
+    ToolActivityStats:
+      type: object
+      required: [totalCalls, runningCount, errorCount, recentTools]
+      properties:
+        totalCalls:
+          type: integer
+        runningCount:
+          type: integer
+        errorCount:
+          type: integer
+        recentTools:
+          type: array
+          items:
+            $ref: "#/components/schemas/ToolActivitySummaryItem"
+
+    OverviewGitFileItem:
+      type: object
+      required: [path, status, additions, deletions]
+      properties:
+        path:
+          type: string
+        status:
+          type: string
+        additions:
+          type: integer
+        deletions:
+          type: integer
+
+    OverviewGitSummary:
+      type: object
+      required: [totalFiles, additions, deletions, files]
+      properties:
+        branch:
+          type: string
+          nullable: true
+        totalFiles:
+          type: integer
+        additions:
+          type: integer
+        deletions:
+          type: integer
+        files:
+          type: array
+          items:
+            $ref: "#/components/schemas/OverviewGitFileItem"
+
+    SubagentDetailResponse:
+      type: object
+      required: [parentConversationId, conversationId, role, status, steps, artifacts, modifiedFiles]
+      properties:
+        parentConversationId:
+          type: string
+        conversationId:
+          type: string
+        role:
+          type: string
+        typeName:
+          type: string
+          nullable: true
+        status:
+          type: string
+        model:
+          type: string
+          nullable: true
+        summary:
+          type: string
+          nullable: true
+        startedAt:
+          type: string
+          format: date-time
+          nullable: true
+        updatedAt:
+          type: string
+          format: date-time
+          nullable: true
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/TranscriptStep"
+        artifacts:
+          type: array
+          items:
+            $ref: "#/components/schemas/ArtifactItem"
+        modifiedFiles:
+          type: array
+          items:
+            type: string
+
     ConversationOverview:
       type: object
       required: [conversationId, artifacts, modifiedFiles, subagents]
@@ -902,15 +1634,250 @@ components:
         subagents:
           type: array
           items:
-            type: object
-            required: [id, role, status]
-            properties:
-              id:
-                type: string
-              role:
-                type: string
-              status:
-                type: string
+            $ref: "#/components/schemas/SubagentItem"
+        backgroundTasks:
+          type: array
+          items:
+            $ref: "#/components/schemas/BackgroundTaskItem"
+        focus:
+          type: string
+          nullable: true
+        steps:
+          type: array
+          items:
+            $ref: "#/components/schemas/AgentStepItem"
+        toolStats:
+          $ref: "#/components/schemas/ToolActivityStats"
+          nullable: true
+        gitSummary:
+          $ref: "#/components/schemas/OverviewGitSummary"
+          nullable: true
+        queuedMessages:
+          type: array
+          items:
+            $ref: "#/components/schemas/QueuedMessageItem"
+        pendingPermissionsCount:
+          type: integer
+          default: 0
+        pendingElicitationsCount:
+          type: integer
+          default: 0
+        contextUsage:
+          $ref: "#/components/schemas/ContextUsage"
+          nullable: true
+        permissionMode:
+          $ref: "#/components/schemas/PermissionMode"
+          nullable: true
+        activityPhase:
+          $ref: "#/components/schemas/ActivityPhase"
+          nullable: true
+        persistentTimers:
+          type: array
+          items:
+            $ref: "#/components/schemas/AkagiTimer"
+
+    AkagiTimer:
+      type: object
+      required: [id, kind, roomId, fireAt, prompt, onLate, status, createdAt]
+      properties:
+        id:
+          type: string
+        kind:
+          type: string
+          enum: [heartbeat, alarm]
+        roomId:
+          type: string
+        fireAt:
+          type: string
+          format: date-time
+        prompt:
+          type: string
+        label:
+          type: string
+          default: ""
+        onLate:
+          type: string
+          enum: [deliver, skip]
+          default: deliver
+        maxLateMinutes:
+          type: integer
+          nullable: true
+        status:
+          type: string
+          enum: [pending, delivered, skipped, cancelled, interrupted]
+        createdAt:
+          type: string
+          format: date-time
+        deliveredAt:
+          type: string
+          format: date-time
+          nullable: true
+        resolvedAt:
+          type: string
+          format: date-time
+          nullable: true
+        lateByMinutes:
+          type: integer
+          nullable: true
+        skipReason:
+          type: string
+          nullable: true
+        interruptedReason:
+          type: string
+          nullable: true
+        resetAt:
+          type: string
+          format: date-time
+          nullable: true
+
+    AkagiPulseOp:
+      type: object
+      required: [opId, seq, cmd, createdAt]
+      properties:
+        opId:
+          type: string
+        seq:
+          type: integer
+        cmd:
+          type: string
+          enum: [timer.set, timer.cancel, timer.move]
+        createdAt:
+          type: string
+          format: date-time
+        timer:
+          $ref: "#/components/schemas/AkagiTimer"
+          nullable: true
+        id:
+          type: string
+          nullable: true
+        roomId:
+          type: string
+          nullable: true
+
+    AkagiTimerDeliverRequest:
+      type: object
+      required: [timerId, kind, roomId, fireAt, prompt, lateByMinutes, deliveryKey]
+      properties:
+        timerId:
+          type: string
+        kind:
+          type: string
+          enum: [heartbeat, alarm]
+        roomId:
+          type: string
+        fireAt:
+          type: string
+          format: date-time
+        prompt:
+          type: string
+        label:
+          type: string
+        lateByMinutes:
+          type: integer
+          minimum: 0
+        deliveryKey:
+          type: string
+        manualRecover:
+          type: boolean
+          default: false
+        recoveryReason:
+          type: string
+          nullable: true
+        clientClockOffsetMs:
+          type: integer
+          nullable: true
+        lateBySeconds:
+          type: integer
+          minimum: 0
+          nullable: true
+        triggerSource:
+          type: string
+          enum: [exact_alarm, delayed_catchup, reconnect, manual]
+          nullable: true
+
+    AkagiTimerDeliverResponse:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [delivered, busy, quota_cooldown, room_not_found]
+        duplicate:
+          type: boolean
+          default: false
+        deliveredAt:
+          type: string
+          format: date-time
+          nullable: true
+        deliveredToRoomId:
+          type: string
+          nullable: true
+        retryAfterSeconds:
+          type: integer
+          nullable: true
+        window:
+          type: string
+          nullable: true
+        resetAt:
+          type: string
+          format: date-time
+          nullable: true
+        groupName:
+          type: string
+          nullable: true
+        message:
+          type: string
+          nullable: true
+        fallbackNotified:
+          type: boolean
+          default: false
+
+    AkagiRoomInfo:
+      type: object
+      required: [id, name]
+      properties:
+        id:
+          type: string
+        conversationId:
+          type: string
+          description: Canonical Pocket Agy conversation ID (differs from id when room.id is a rollback-rebound acpSessionId)
+        name:
+          type: string
+        purpose:
+          type: string
+          default: ""
+        tone:
+          type: string
+          default: ""
+        lastActive:
+          type: string
+          format: date-time
+          nullable: true
+        brief:
+          type: string
+          default: ""
+
+    AkagiRoomsSnapshot:
+      type: object
+      required: [version, rooms]
+      properties:
+        version:
+          type: integer
+          default: 1
+        currentRoomId:
+          type: string
+          nullable: true
+        heartbeatRoomId:
+          type: string
+          nullable: true
+        nextHeartbeatFireAt:
+          type: string
+          format: date-time
+          nullable: true
+        rooms:
+          type: array
+          items:
+            $ref: "#/components/schemas/AkagiRoomInfo"
 
     ModelOption:
       type: object

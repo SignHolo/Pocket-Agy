@@ -17,6 +17,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.pocketagy.app.core.akagi.AkagiTimerEngine
 import com.pocketagy.app.core.monitor.AgentMonitorService
 import com.pocketagy.app.core.storage.ConnectionStore
 import com.pocketagy.app.core.storage.SettingsStore
@@ -36,11 +37,16 @@ class MainActivity : ComponentActivity() {
     @Inject
     lateinit var connectionStore: ConnectionStore
 
+    @Inject
+    lateinit var akagiTimerEngine: AkagiTimerEngine
+
     private var pendingDeepLink by mutableStateOf<Pair<String, String>?>(null)
     private var pendingConversationId by mutableStateOf<String?>(null)
+    private var pendingOpenTimers by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        akagiTimerEngine.start()
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
@@ -49,6 +55,7 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             pendingDeepLink = extractPairingDeepLink(intent)
             pendingConversationId = extractConversationDeepLink(intent)
+            pendingOpenTimers = extractOpenTimersIntent(intent)
         }
 
         // Hold first draw briefly (<= 300ms cap) until theme & pairing preferences hydrate
@@ -100,6 +107,8 @@ class MainActivity : ComponentActivity() {
                     onDeepLinkConsumed = { pendingDeepLink = null },
                     pendingConversationId = pendingConversationId,
                     onConversationDeepLinkConsumed = { pendingConversationId = null },
+                    pendingOpenTimers = pendingOpenTimers,
+                    onOpenTimersConsumed = { pendingOpenTimers = false },
                 )
             }
         }
@@ -113,6 +122,9 @@ class MainActivity : ComponentActivity() {
         }
         extractConversationDeepLink(intent)?.let { convId ->
             pendingConversationId = convId
+        }
+        if (extractOpenTimersIntent(intent)) {
+            pendingOpenTimers = true
         }
     }
 
@@ -132,6 +144,9 @@ class MainActivity : ComponentActivity() {
         intent?.getStringExtra(AgentMonitorService.EXTRA_CONVERSATION_ID)
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
+
+    private fun extractOpenTimersIntent(intent: Intent?): Boolean =
+        intent?.getBooleanExtra(AkagiTimerEngine.EXTRA_OPEN_TIMERS, false) == true
 
     private companion object {
         const val FIRST_DRAW_HOLD_CAP_MS = 300L

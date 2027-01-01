@@ -150,6 +150,7 @@ fun CodeBlockCard(
     code: String,
     language: String? = null,
     modifier: Modifier = Modifier,
+    deferHighlight: Boolean = false,
 ) {
     val appearance = LocalAppearanceConfig.current
     val palette = codePaletteFor(appearance.codeTheme)
@@ -261,7 +262,9 @@ fun CodeBlockCard(
             val showLineNumbers = appearance.showCodeLineNumbers
             val gutterDigits = lineCount.toString().length.coerceAtLeast(2)
             val gutterWidth = (gutterDigits * 9 + 14).dp
-            val skipHighlight = code.length > MAX_HIGHLIGHT_CHARS || lineCount > MAX_HIGHLIGHT_LINES
+            val skipHighlight = deferHighlight ||
+                code.length > MAX_HIGHLIGHT_CHARS ||
+                lineCount > MAX_HIGHLIGHT_LINES
 
             if (wrapLines) {
                 // Only compute per-line highlights when wrap mode is active

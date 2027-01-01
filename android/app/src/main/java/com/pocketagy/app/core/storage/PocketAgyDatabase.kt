@@ -38,6 +38,10 @@ data class CachedConversationEntity(
     val title: String,
     val summary: String? = null,
     val runState: String,
+    val activityPhase: String? = null,
+    val activeBackgroundTaskCount: Int = 0,
+    val activeSubagentCount: Int = 0,
+    val awaitingDesktopInput: Boolean = false,
     val pinned: Boolean,
     val starred: Boolean,
     val archived: Boolean,
@@ -145,15 +149,20 @@ interface PocketAgyDao {
     @Query(
         "UPDATE cached_conversations " +
             "SET runState = :runState, " +
+            "activityPhase = COALESCE(:activityPhase, activityPhase), " +
+            "activeBackgroundTaskCount = :activeBackgroundTaskCount, " +
+            "awaitingDesktopInput = :awaitingDesktopInput, " +
             "title = COALESCE(:title, title), " +
             "updatedAtIso = :updatedAtIso, " +
             "updatedAtMs = CASE WHEN :updatedAtMs > 0 THEN :updatedAtMs ELSE updatedAtMs END " +
-            "WHERE id = :id " +
-            "AND (runState != :runState OR (:title IS NOT NULL AND title != :title) OR updatedAtIso != :updatedAtIso)",
+            "WHERE id = :id",
     )
     suspend fun updateConversationState(
         id: String,
         runState: String,
+        activityPhase: String? = null,
+        activeBackgroundTaskCount: Int = 0,
+        awaitingDesktopInput: Boolean = false,
         title: String?,
         updatedAtIso: String,
         updatedAtMs: Long = 0L,
@@ -165,11 +174,36 @@ interface PocketAgyDao {
     )
     fun observeSteps(conversationId: String): Flow<List<CachedTranscriptStepEntity>>
 
+    @Query(
+        "SELECT * FROM (" +
+            "SELECT * FROM cached_transcript_steps " +
+            "WHERE conversationId = :conversationId ORDER BY stepIndex DESC LIMIT :limit" +
+            ") ORDER BY stepIndex ASC",
+    )
+    fun observeRecentSteps(conversationId: String, limit: Int): Flow<List<CachedTranscriptStepEntity>>
+
+    @Query("SELECT COUNT(*) FROM cached_transcript_steps WHERE conversationId = :conversationId")
+    suspend fun countSteps(conversationId: String): Int
+
+    @Query("SELECT MIN(stepIndex) FROM cached_transcript_steps WHERE conversationId = :conversationId")
+    suspend fun minStepIndex(conversationId: String): Int?
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertSteps(items: List<CachedTranscriptStepEntity>)
 
     @Query("DELETE FROM cached_transcript_steps WHERE conversationId = :conversationId")
     suspend fun deleteStepsForConversation(conversationId: String)
+
+    @Transaction
+    suspend fun replaceStepsForConversation(
+        conversationId: String,
+        items: List<CachedTranscriptStepEntity>,
+    ) {
+        deleteStepsForConversation(conversationId)
+        if (items.isNotEmpty()) {
+            upsertSteps(items)
+        }
+    }
 
     @Query("DELETE FROM cached_transcript_steps WHERE conversationId IN (:ids)")
     suspend fun deleteStepsForConversationIds(ids: List<String>)
@@ -188,6 +222,14 @@ interface PocketAgyDao {
     @Query("SELECT MAX(stepIndex) FROM cached_transcript_steps WHERE conversationId = :conversationId")
     suspend fun maxStepIndex(conversationId: String): Int?
 
+    @Query(
+        "SELECT EXISTS(" +
+            "SELECT 1 FROM cached_transcript_steps " +
+            "WHERE conversationId = :conversationId AND payloadJson LIKE '%<truncated %'" +
+            ")",
+    )
+    suspend fun hasTruncatedSteps(conversationId: String): Boolean
+
     @Transaction
     suspend fun clearAll() {
         clearSteps()
@@ -202,7 +244,7 @@ interface PocketAgyDao {
         CachedConversationEntity::class,
         CachedTranscriptStepEntity::class,
     ],
-    version = 4,
+    version = 5,
     exportSchema = false,
 )
 abstract class PocketAgyDatabase : RoomDatabase() {

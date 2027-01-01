@@ -57,13 +57,16 @@ import com.pocketagy.app.ui.theme.StatusWarning
 @Composable
 fun PairingScreen(
     hostUrl: String,
+    profileLabel: String = "",
     pin: String,
     health: HealthResponse?,
     isCheckingHealth: Boolean,
     isPairing: Boolean,
     errorMessage: String?,
     canNavigateBack: Boolean,
+    savedProfileCount: Int = 0,
     onHostUrlChange: (String) -> Unit,
+    onProfileLabelChange: (String) -> Unit = {},
     onPinChange: (String) -> Unit,
     onTestConnection: () -> Unit,
     onPairSubmitted: () -> Unit,
@@ -103,9 +106,27 @@ fun PairingScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             Text(
-                text = "Open ${ConnectionConfig.DEFAULT_BRIDGE_URL}/pair on your laptop (or scan the QR code with your camera) to view the 6-digit pairing PIN.",
+                text = if (savedProfileCount > 0) {
+                    "Enter the bridge URL and 6-digit PIN from your host's /pair page. Paired hosts are automatically saved to your Host Switcher without removing existing profiles."
+                } else {
+                    "Open ${ConnectionConfig.DEFAULT_BRIDGE_URL}/pair on your laptop (or scan the QR code with your camera) to view the 6-digit pairing PIN."
+                },
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            OutlinedTextField(
+                value = profileLabel,
+                onValueChange = onProfileLabelChange,
+                enabled = !isPairing,
+                label = { Text("Host Profile Label (Optional)") },
+                placeholder = { Text("e.g. Workspace, Personal Assistant") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(
+                    imeAction = ImeAction.Next,
+                ),
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
             )
 
             OutlinedTextField(

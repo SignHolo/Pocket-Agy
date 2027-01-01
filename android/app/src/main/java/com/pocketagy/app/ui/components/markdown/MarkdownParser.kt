@@ -70,6 +70,10 @@ object MarkdownParser {
     private val ORDERED_REGEX = Regex("""^\s*(\d+)\.\s+(.*)$""")
     private val DIVIDER_REGEX = Regex("""^([-*_])(?:\s*\1){2,}\s*$""")
     private val TABLE_SEP_CELL_REGEX = Regex("""^:?-{1,}:?$""")
+    private val TRUNCATED_MARKER_REGEX = Regex(
+        """^<truncated\s+\d+\s+bytes>$""",
+        RegexOption.IGNORE_CASE,
+    )
     private val CALLOUT_HEADER_REGEX = Regex(
         """^\[!(NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:\s+(.*))?$""",
         RegexOption.IGNORE_CASE,
@@ -118,12 +122,27 @@ object MarkdownParser {
                 val fenceTicks = trimmed.takeWhile { it == '`' }.length
                 val language = trimmed.substring(fenceTicks).trim().takeIf { it.isNotEmpty() }
                 val codeLines = mutableListOf<String>()
+                var sawTruncatedMarker = false
                 index++
                 while (index < lines.size) {
                     val codeLine = lines[index]
                     val codeTrimmed = codeLine.trim()
                     if (isClosingFence(codeTrimmed, fenceTicks)) {
                         index++
+                        break
+                    }
+                    if (TRUNCATED_MARKER_REGEX.matches(codeTrimmed)) {
+                        sawTruncatedMarker = true
+                        codeLines += codeLine
+                        index++
+                        continue
+                    }
+                    // Defensive recovery: if an upstream truncated transcript deleted a closing
+                    // fence, close the code block cleanly before subsequent top-level Markdown.
+                    if (sawTruncatedMarker && isTruncatedFenceBreakBoundary(codeTrimmed)) {
+                        while (codeLines.isNotEmpty() && codeLines.last().isBlank()) {
+                            codeLines.removeAt(codeLines.lastIndex)
+                        }
                         break
                     }
                     codeLines += codeLine
@@ -247,7 +266,7 @@ object MarkdownParser {
                     if (TASK_REGEX.matches(raw)) break
                     val match = BULLET_REGEX.matchEntire(raw) ?: break
                     val leadingSpaces = raw.takeWhile { it == ' ' || it == '\t' }
-                        .sumOf { if (it == '\t') 4 else 1 }
+                        .fold(0) { acc, c -> acc + if (c == '\t') 4 else 1 }
                     items += match.groupValues[1].trim()
                     rawIndents += (leadingSpaces / 2).coerceIn(0, 3)
                     index++
@@ -340,6 +359,17 @@ object MarkdownParser {
                 }
             }
 
+            // Bold + Italic: ***text***
+            if (ch == '*' && i + 2 < len && text[i + 1] == '*' && text[i + 2] == '*') {
+                val close = text.indexOf("***", startIndex = i + 3)
+                if (close > i + 3) {
+                    flushPlain()
+                    result += MdInline.Bold("*${text.substring(i + 3, close)}*")
+                    i = close + 3
+                    continue
+                }
+            }
+
             // Bold: **text**
             if (ch == '*' && i + 1 < len && text[i + 1] == '*') {
                 val close = text.indexOf("**", startIndex = i + 2)
@@ -396,6 +426,13 @@ object MarkdownParser {
         if (!trimmedLine.startsWith("`")) return false
         val tickCount = trimmedLine.takeWhile { it == '`' }.length
         return tickCount >= openTicks && trimmedLine.substring(tickCount).isBlank()
+    }
+
+    private fun isTruncatedFenceBreakBoundary(trimmedLine: String): Boolean {
+        if (trimmedLine.isEmpty()) return false
+        return DIVIDER_REGEX.matches(trimmedLine) ||
+            HEADING_REGEX.matches(trimmedLine) ||
+            trimmedLine.startsWith("> [!")
     }
 
     private fun stripTrailingHeadingHashes(text: String): String {

@@ -76,6 +76,7 @@ export class LiveAgy2Engine implements EngineAdapter {
   private readonly client: ConversationServiceClient | null;
   private readonly agentApi: AgentApiRunner | null;
   private cache: ConversationCache | null = null;
+  private hasActiveClientsProvider: (() => boolean) | undefined;
   private readonly deltaListeners = new Set<(delta: ConversationDeltaEvent) => void>();
   private unsubscribeCacheDelta: (() => void) | null = null;
 
@@ -127,6 +128,19 @@ export class LiveAgy2Engine implements EngineAdapter {
     };
   }
 
+  public setHasActiveClientsProvider(fn: () => boolean): void {
+    this.hasActiveClientsProvider = fn;
+    this.cache?.setHasActiveClientsProvider(fn);
+  }
+
+  public isCompleteActiveSnapshot(): boolean {
+    return this.cache ? this.cache.isCompleteActiveSnapshot() : true;
+  }
+
+  public getCachedConversation(conversationId: string): ConversationSummary | undefined {
+    return this.cache?.getCached(conversationId);
+  }
+
   public async enableCacheAndWarmup(
     options?: Partial<ConversationCacheOptions>,
   ): Promise<void> {
@@ -136,6 +150,8 @@ export class LiveAgy2Engine implements EngineAdapter {
     if (!this.cache) {
       this.cache = new ConversationCache(this.client, {
         cacheFilePath: path.join(this.config.dataDir, "conversations-cache.json"),
+        brainDir: this.config.antigravityBrainDir,
+        hasActiveClients: this.hasActiveClientsProvider,
         ...options,
       });
       this.unsubscribeCacheDelta = this.cache.onDelta((delta) => {
@@ -167,7 +183,16 @@ export class LiveAgy2Engine implements EngineAdapter {
     return client.listConversations(options);
   }
 
-  public async getConversation(conversationId: string): Promise<ConversationSummary> {
+  public async getConversation(
+    conversationId: string,
+    options?: { readonly preferCache?: boolean | undefined },
+  ): Promise<ConversationSummary> {
+    if (options?.preferCache) {
+      const cached = this.cache?.getCached(conversationId);
+      if (cached) {
+        return cached;
+      }
+    }
     const { client } = this.ensureReady();
     const summary = await client.getConversation(conversationId);
     this.cache?.upsert(summary);
@@ -235,6 +260,19 @@ export class LiveAgy2Engine implements EngineAdapter {
   ): Promise<Record<string, unknown>> {
     const { agentApi } = this.ensureReady();
     return agentApi.getConversationMetadata(conversationId);
+  }
+
+  public async listChildConversations(
+    parentConversationId: string,
+  ): Promise<ConversationSummary[]> {
+    if (!this.isReady() || !this.client) {
+      return [];
+    }
+    try {
+      return await this.client.listChildConversations(parentConversationId);
+    } catch {
+      return [];
+    }
   }
 
   private emitDelta(delta: ConversationDeltaEvent): void {

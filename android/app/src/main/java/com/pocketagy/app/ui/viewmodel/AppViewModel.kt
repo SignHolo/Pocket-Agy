@@ -3,9 +3,12 @@ package com.pocketagy.app.ui.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.pocketagy.app.core.akagi.AkagiTimerEngine
 import com.pocketagy.app.core.model.ConnectionConfig
 import com.pocketagy.app.core.model.ConversationSummary
+import com.pocketagy.app.core.model.HostProfile
 import com.pocketagy.app.core.model.ModelOption
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.QuotaSnapshot
 import com.pocketagy.app.core.model.RunState
@@ -30,6 +33,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
@@ -44,6 +48,8 @@ import javax.inject.Inject
 data class AppUiState(
     val isHydrated: Boolean = false,
     val isPaired: Boolean = false,
+    val activeProfileId: String? = null,
+    val hostProfiles: List<HostProfile> = emptyList(),
     val hostUrl: String = ConnectionConfig.DEFAULT_BRIDGE_URL,
     val hostLabel: String = "192.168.1.6:7842",
     val isConnected: Boolean = false,
@@ -57,7 +63,12 @@ data class AppUiState(
     val isRefreshingModels: Boolean = false,
     val selectedModelId: String? = null,
     val selectedEffort: EffortLevel? = null,
+    val defaultPermissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
+    val scrollToOpenKeyboard: Boolean = false,
     val quota: QuotaUi = QuotaUi(null, null),
+    val heartbeatRoomId: String? = null,
+    val armedTimersCount: Int = 0,
+    val interruptedTimersCount: Int = 0,
     val isRefreshing: Boolean = false,
     val errorMessage: String? = null,
 )
@@ -66,6 +77,7 @@ data class AppUiState(
 class AppViewModel @Inject constructor(
     private val repository: PocketAgyRepository,
     private val settingsStore: SettingsStore,
+    private val akagiTimerEngine: AkagiTimerEngine,
     private val json: Json,
 ) : ViewModel() {
 
@@ -86,9 +98,14 @@ class AppViewModel @Inject constructor(
 
     val isConnectionHydrated: StateFlow<Boolean> = repository.isConnectionHydrated
 
+    /** Isolated quota flow so periodic quota updates only recompose the drawer footer, never ChatScreen. */
+    val quotaState: StateFlow<QuotaUi> = _quota.asStateFlow()
+
     private data class HostBundle(
         val isHydrated: Boolean,
         val isPaired: Boolean,
+        val activeProfileId: String?,
+        val hostProfiles: List<HostProfile>,
         val hostUrl: String,
         val hostLabel: String,
         val isConnected: Boolean,
@@ -102,26 +119,31 @@ class AppViewModel @Inject constructor(
         val selectedProjectId: String?,
         val projectGroups: List<DrawerProjectGroup>,
         val conversationsById: Map<String, ConversationSummary>,
+        val heartbeatRoomId: String?,
+        val armedTimersCount: Int,
+        val interruptedTimersCount: Int,
     )
 
     private data class StatusBundle(
         val models: List<ModelChoice>,
         val isRefreshingModels: Boolean,
-        val quota: QuotaUi,
         val isRefreshing: Boolean,
         val errorMessage: String?,
     )
 
     private val hostBundleFlow = combine(
-        repository.connection,
+        repository.connectionSnapshot,
         repository.socketState,
         repository.isOnline,
         repository.isConnectionHydrated,
         settingsStore.settings,
-    ) { config, socketState, isOnline, isHydrated, settings ->
+    ) { snapshot, socketState, isOnline, isHydrated, settings ->
+        val config = snapshot.activeConnection
         HostBundle(
             isHydrated = isHydrated,
             isPaired = config.isPaired,
+            activeProfileId = snapshot.activeProfileId,
+            hostProfiles = snapshot.profiles,
             hostUrl = config.baseUrl,
             hostLabel = formatHostLabel(config),
             isConnected = socketState == SocketState.CONNECTED,
@@ -135,18 +157,32 @@ class AppViewModel @Inject constructor(
         repository.projects,
         repository.conversations,
         _selectedProjectId,
-    ) { projects, conversations, selectedProjectId ->
+        akagiTimerEngine.timers,
+        akagiTimerEngine.rooms,
+    ) { projects, conversations, selectedProjectId, timers, rooms ->
         val projectIds = projects.map { it.id }.toSet()
         val effectiveSelectedProjectId = selectedProjectId?.takeIf {
             it == UNASSIGNED_PROJECT_ID || it in projectIds
         }
-        val projectGroups = DrawerOrdering.buildSortedProjectGroups(projects, conversations)
+        val activeHeartbeatTimer = timers.firstOrNull {
+            it.id == "heartbeat" && (it.status == "pending" || it.status == "interrupted")
+        }
+        val rawHeartbeatRoomId = activeHeartbeatTimer?.roomId ?: rooms.heartbeatRoomId
+        val heartbeatRoomId = rawHeartbeatRoomId?.let { rooms.resolveConversationId(it) }
+        val projectGroups = DrawerOrdering.buildSortedProjectGroups(
+            projects = projects,
+            conversations = conversations,
+            heartbeatRoomId = heartbeatRoomId,
+        )
         val orderedProjects = DrawerOrdering.sortProjectsForPicker(projects, projectGroups)
         DomainBundle(
             projects = orderedProjects,
             selectedProjectId = effectiveSelectedProjectId,
             projectGroups = projectGroups,
             conversationsById = conversations.associateBy { it.id },
+            heartbeatRoomId = heartbeatRoomId,
+            armedTimersCount = timers.count { it.status == "pending" },
+            interruptedTimersCount = timers.count { it.status == "interrupted" },
         )
     }
         .flowOn(Dispatchers.Default)
@@ -155,14 +191,12 @@ class AppViewModel @Inject constructor(
     private val statusBundleFlow = combine(
         _models,
         _isRefreshingModels,
-        _quota,
         _isRefreshing,
         _errorMessage,
-    ) { models, isRefreshingModels, quota, isRefreshing, errorMessage ->
+    ) { models, isRefreshingModels, isRefreshing, errorMessage ->
         StatusBundle(
             models = models,
             isRefreshingModels = isRefreshingModels,
-            quota = quota,
             isRefreshing = isRefreshing,
             errorMessage = errorMessage,
         )
@@ -176,6 +210,8 @@ class AppViewModel @Inject constructor(
         AppUiState(
             isHydrated = host.isHydrated,
             isPaired = host.isPaired,
+            activeProfileId = host.activeProfileId,
+            hostProfiles = host.hostProfiles,
             hostUrl = host.hostUrl,
             hostLabel = host.hostLabel,
             isConnected = host.isConnected,
@@ -189,7 +225,11 @@ class AppViewModel @Inject constructor(
             isRefreshingModels = status.isRefreshingModels,
             selectedModelId = host.settings.selectedModelId,
             selectedEffort = parseEffortLevel(host.settings.effort),
-            quota = status.quota,
+            defaultPermissionMode = host.settings.defaultPermissionMode,
+            scrollToOpenKeyboard = host.settings.scrollToOpenKeyboard,
+            heartbeatRoomId = domain.heartbeatRoomId,
+            armedTimersCount = domain.armedTimersCount,
+            interruptedTimersCount = domain.interruptedTimersCount,
             isRefreshing = status.isRefreshing,
             errorMessage = status.errorMessage,
         )
@@ -213,15 +253,30 @@ class AppViewModel @Inject constructor(
         }
 
         viewModelScope.launch {
-            var wasPaired = false
+            var lastHostIdentity: String? = null
             repository.connection.collect { config ->
                 val isPaired = config.isPaired
-                if (isPaired && !wasPaired) {
-                    wasPaired = true
+                val identity = if (isPaired) {
+                    "${config.activeProfileId.orEmpty()}|${config.baseUrl}|${config.deviceId.orEmpty()}"
+                } else {
+                    null
+                }
+                if (identity != null && identity != lastHostIdentity) {
+                    val wasSwitching = lastHostIdentity != null
+                    lastHostIdentity = identity
+                    if (wasSwitching) {
+                        refreshJob?.cancel()
+                        modelsRefreshJob?.cancel()
+                        conversationsRefreshJob?.cancel()
+                        _selectedProjectId.value = null
+                        _models.value = emptyList()
+                        _quota.value = QuotaUi(null, null)
+                        _errorMessage.value = null
+                    }
                     repository.startSocket()
                     refreshAll(force = true)
-                } else if (!isPaired && wasPaired) {
-                    wasPaired = false
+                } else if (identity == null && lastHostIdentity != null) {
+                    lastHostIdentity = null
                     refreshJob?.cancel()
                     modelsRefreshJob?.cancel()
                     conversationsRefreshJob?.cancel()
@@ -265,8 +320,13 @@ class AppViewModel @Inject constructor(
         viewModelScope.launch {
             val config = repository.connection.first()
             if (!config.isPaired) return@launch
+            val wasAlreadyConnected = repository.socketState.value == SocketState.CONNECTED
             repository.resumeSocketFromBackground()
             refreshConversationsIfStale(minIntervalMs = FOREGROUND_REFRESH_DEBOUNCE_MS)
+            // When resuming from a paused socket, AkagiTimerEngine's CONNECTED collector syncs automatically.
+            if (wasAlreadyConnected) {
+                akagiTimerEngine.syncAndDeliverDueTimers()
+            }
         }
     }
 
@@ -380,6 +440,49 @@ class AppViewModel @Inject constructor(
 
     fun selectProject(projectId: String?) {
         _selectedProjectId.value = projectId
+    }
+
+    fun switchHostProfile(profileId: String, onSwitched: () -> Unit = {}) {
+        viewModelScope.launch {
+            repository.switchHostProfile(profileId)
+                .onSuccess { onSwitched() }
+                .onFailure { err ->
+                    _errorMessage.value = err.message ?: "Failed to switch host profile."
+                }
+        }
+    }
+
+    fun renameHostProfile(profileId: String, newLabel: String) {
+        viewModelScope.launch {
+            repository.renameHostProfile(profileId, newLabel)
+                .onFailure { err ->
+                    _errorMessage.value = err.message ?: "Failed to rename host profile."
+                }
+        }
+    }
+
+    fun removeHostProfile(profileId: String) {
+        viewModelScope.launch {
+            repository.removeHostProfile(profileId)
+                .onFailure { err ->
+                    _errorMessage.value = err.message ?: "Failed to remove host profile."
+                }
+        }
+    }
+
+    fun toggleProfileEndpoint(profile: HostProfile, useRemote: Boolean) {
+        if (useRemote && profile.remoteUrl.isBlank()) {
+            _errorMessage.value = "Set a Remote HTTPS URL in Settings for ${profile.label} first."
+            return
+        }
+        viewModelScope.launch {
+            repository.updateProfileEndpoints(
+                profileId = profile.id,
+                useRemoteEndpoint = useRemote,
+            ).onFailure { err ->
+                _errorMessage.value = err.message ?: "Failed to switch endpoint."
+            }
+        }
     }
 
     fun performProjectAction(
@@ -516,22 +619,24 @@ class AppViewModel @Inject constructor(
 
     private fun mapQuotaSnapshot(snapshot: QuotaSnapshot): QuotaUi {
         val buckets = snapshot.groups.flatMap { it.buckets }
-        val fiveHour = buckets.firstOrNull { bucket ->
+        val fiveHourBucket = buckets.firstOrNull { bucket ->
             bucket.window.equals("5h", ignoreCase = true) ||
                 bucket.id.contains("5h", ignoreCase = true) ||
                 bucket.name.contains("5h", ignoreCase = true)
-        }?.remainingFraction?.toFloat()?.coerceIn(0f, 1f)
-
-        val weekly = buckets.firstOrNull { bucket ->
+        }
+        val weeklyBucket = buckets.firstOrNull { bucket ->
             bucket.window.equals("weekly", ignoreCase = true) ||
                 bucket.window.contains("week", ignoreCase = true) ||
                 bucket.id.contains("week", ignoreCase = true) ||
                 bucket.name.contains("week", ignoreCase = true)
-        }?.remainingFraction?.toFloat()?.coerceIn(0f, 1f)
+        }
 
         return QuotaUi(
-            fiveHourRemaining = fiveHour,
-            weeklyRemaining = weekly,
+            fiveHourRemaining = fiveHourBucket?.remainingFraction?.toFloat()?.coerceIn(0f, 1f),
+            weeklyRemaining = weeklyBucket?.remainingFraction?.toFloat()?.coerceIn(0f, 1f),
+            fiveHourResetTime = fiveHourBucket?.resetTime,
+            weeklyResetTime = weeklyBucket?.resetTime,
+            groups = snapshot.groups,
         )
     }
 
@@ -544,6 +649,10 @@ class AppViewModel @Inject constructor(
     }
 
     private fun formatHostLabel(config: ConnectionConfig): String {
+        val label = config.profileLabel?.trim()?.takeIf { it.isNotEmpty() }
+        if (label != null) {
+            return label
+        }
         val named = config.hostName?.trim()?.takeIf { it.isNotEmpty() }
         if (named != null) {
             return named

@@ -1,6 +1,14 @@
 package com.pocketagy.app.core.network
 
 import com.pocketagy.app.core.media.AttachmentReader
+import com.pocketagy.app.core.model.AkagiPendingOpsResponse
+import com.pocketagy.app.core.model.AkagiPulseAckRequest
+import com.pocketagy.app.core.model.AkagiRoomsSnapshot
+import com.pocketagy.app.core.model.AkagiSummonRequest
+import com.pocketagy.app.core.model.AkagiSummonResponse
+import com.pocketagy.app.core.model.AkagiTimerDeliverRequest
+import com.pocketagy.app.core.model.AkagiTimerDeliverResponse
+import com.pocketagy.app.core.model.AkagiTimersSyncRequest
 import com.pocketagy.app.core.model.ApiError
 import com.pocketagy.app.core.model.AutomationItem
 import com.pocketagy.app.core.model.AutomationsResponse
@@ -18,18 +26,26 @@ import com.pocketagy.app.core.model.ModelsResponse
 import com.pocketagy.app.core.model.PairExchangeRequest
 import com.pocketagy.app.core.model.PairExchangeResponse
 import com.pocketagy.app.core.model.PermissionDecisionRequest
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.model.PluginsResponse
 import com.pocketagy.app.core.model.ProjectDiffResponse
 import com.pocketagy.app.core.model.ProjectItem
 import com.pocketagy.app.core.model.ProjectsResponse
+import com.pocketagy.app.core.model.QueuedMessageItem
+import com.pocketagy.app.core.model.QueuedMessagesResponse
 import com.pocketagy.app.core.model.QuotaSnapshot
+import com.pocketagy.app.core.model.RollbackRequest
+import com.pocketagy.app.core.model.RollbackResponse
 import com.pocketagy.app.core.model.SendMessageRequest
 import com.pocketagy.app.core.model.SendMessageResponse
+import com.pocketagy.app.core.model.SetPermissionModeRequest
 import com.pocketagy.app.core.model.StagedUpload
+import com.pocketagy.app.core.model.SubagentDetailResponse
 import com.pocketagy.app.core.model.ToggleAutomationRequest
 import com.pocketagy.app.core.model.TranscriptResponse
 import com.pocketagy.app.core.model.UpdateConversationRequest
 import com.pocketagy.app.core.model.UpdateProjectRequest
+import com.pocketagy.app.core.model.UpdateQueueItemRequest
 import com.pocketagy.app.core.model.WorkspaceFileContent
 import com.pocketagy.app.core.model.WorkspaceFilesResponse
 import kotlinx.coroutines.CancellationException
@@ -85,6 +101,14 @@ class BridgeApiClient(
         .connectTimeout(4, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
         .callTimeout(6, TimeUnit.SECONDS)
+        .build()
+
+    // Dedicated bounded HTTP client for background micro-task timer sync & delivery
+    private val timerClient: OkHttpClient = httpClient.newBuilder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(15, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(18, TimeUnit.SECONDS)
         .build()
 
     suspend fun checkHealth(baseUrl: String): Result<HealthResponse> =
@@ -318,6 +342,122 @@ class BridgeApiClient(
                 .build()
         }
 
+    suspend fun getSubagentDetail(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        subagentConversationId: String,
+    ): Result<SubagentDetailResponse> =
+        executeJson(serializer = SubagentDetailResponse.serializer()) {
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "subagents",
+                    subagentConversationId,
+                ).build(),
+                accessToken,
+            )
+                .get()
+                .build()
+        }
+
+    suspend fun getAkagiPendingOps(
+        baseUrl: String,
+        accessToken: String,
+    ): Result<AkagiPendingOpsResponse> =
+        executeJson(
+            serializer = AkagiPendingOpsResponse.serializer(),
+            client = timerClient,
+        ) {
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "pulse", "pending").build(),
+                accessToken,
+            )
+                .get()
+                .build()
+        }
+
+    suspend fun ackAkagiPulseOps(
+        baseUrl: String,
+        accessToken: String,
+        body: AkagiPulseAckRequest,
+    ): Result<Unit> =
+        executeEmpty(client = timerClient) {
+            val payload = json.encodeToString(AkagiPulseAckRequest.serializer(), body)
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "pulse", "ack").build(),
+                accessToken,
+            )
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun syncAkagiTimers(
+        baseUrl: String,
+        accessToken: String,
+        body: AkagiTimersSyncRequest,
+    ): Result<Unit> =
+        executeEmpty(client = timerClient) {
+            val payload = json.encodeToString(AkagiTimersSyncRequest.serializer(), body)
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "timers", "sync").build(),
+                accessToken,
+            )
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun deliverAkagiTimer(
+        baseUrl: String,
+        accessToken: String,
+        body: AkagiTimerDeliverRequest,
+    ): Result<AkagiTimerDeliverResponse> =
+        executeJson(
+            serializer = AkagiTimerDeliverResponse.serializer(),
+            client = timerClient,
+        ) {
+            val payload = json.encodeToString(AkagiTimerDeliverRequest.serializer(), body)
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "timers", "deliver").build(),
+                accessToken,
+            )
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun getAkagiRooms(
+        baseUrl: String,
+        accessToken: String,
+    ): Result<AkagiRoomsSnapshot> =
+        executeJson(serializer = AkagiRoomsSnapshot.serializer()) {
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "rooms").build(),
+                accessToken,
+            )
+                .get()
+                .build()
+        }
+
+    suspend fun summonAkagi(
+        baseUrl: String,
+        accessToken: String,
+        roomId: String,
+        body: AkagiSummonRequest = AkagiSummonRequest(),
+    ): Result<AkagiSummonResponse> =
+        executeJson(serializer = AkagiSummonResponse.serializer()) {
+            val payload = json.encodeToString(AkagiSummonRequest.serializer(), body)
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "akagi", "rooms", roomId, "summon").build(),
+                accessToken,
+            )
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
     suspend fun getArtifactContent(
         baseUrl: String,
         accessToken: String,
@@ -433,6 +573,221 @@ class BridgeApiClient(
                 .post(payload.toRequestBody(JSON_MEDIA_TYPE))
                 .build()
         }
+
+    suspend fun listQueue(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+    ): Result<QueuedMessagesResponse> =
+        executeJson(serializer = QueuedMessagesResponse.serializer()) {
+            authedBuilder(
+                urlBuilder(baseUrl, "api", "v1", "conversations", conversationId, "queue").build(),
+                accessToken,
+            )
+                .get()
+                .build()
+        }
+
+    suspend fun sendQueuedNow(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        itemId: String,
+    ): Result<Unit> =
+        executeEmpty {
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "queue",
+                    itemId,
+                    "send-now",
+                ).build(),
+                accessToken,
+            )
+                .post(ByteArray(0).toRequestBody(null))
+                .build()
+        }
+
+    suspend fun updateQueuedItem(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        itemId: String,
+        content: String,
+    ): Result<QueuedMessageItem> =
+        executeJson(serializer = QueuedMessageItem.serializer()) {
+            val payload = json.encodeToString(
+                UpdateQueueItemRequest.serializer(),
+                UpdateQueueItemRequest(content = content),
+            )
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "queue",
+                    itemId,
+                ).build(),
+                accessToken,
+            )
+                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun cancelQueuedItem(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        itemId: String,
+    ): Result<Unit> =
+        executeEmpty {
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "queue",
+                    itemId,
+                ).build(),
+                accessToken,
+            )
+                .delete()
+                .build()
+        }
+
+    suspend fun setPermissionMode(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        mode: PermissionMode,
+    ): Result<ConversationSummary> =
+        executeJson(serializer = ConversationSummary.serializer()) {
+            val payload = json.encodeToString(
+                SetPermissionModeRequest.serializer(),
+                SetPermissionModeRequest(permissionMode = mode),
+            )
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "permissions",
+                    "mode",
+                ).build(),
+                accessToken,
+            )
+                .patch(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun rollbackToStep(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        targetStepIndex: Int,
+    ): Result<RollbackResponse> =
+        executeJson(serializer = RollbackResponse.serializer()) {
+            val payload = json.encodeToString(
+                RollbackRequest.serializer(),
+                RollbackRequest(targetStepIndex = targetStepIndex),
+            )
+            authedBuilder(
+                urlBuilder(
+                    baseUrl,
+                    "api",
+                    "v1",
+                    "conversations",
+                    conversationId,
+                    "rollback",
+                ).build(),
+                accessToken,
+            )
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .build()
+        }
+
+    suspend fun getConversationMedia(
+        baseUrl: String,
+        accessToken: String,
+        conversationId: String,
+        mediaId: String,
+    ): Result<Pair<String, ByteArray>> = fetchBinary(
+        url = urlBuilder(
+            baseUrl,
+            "api",
+            "v1",
+            "conversations",
+            conversationId,
+            "media",
+            mediaId,
+        ).build(),
+        accessToken = accessToken,
+        maxBytes = MAX_MEDIA_BYTES,
+    )
+
+    suspend fun getProjectFileRaw(
+        baseUrl: String,
+        accessToken: String,
+        projectId: String,
+        path: String,
+    ): Result<Pair<String, ByteArray>> = fetchBinary(
+        url = urlBuilder(baseUrl, "api", "v1", "projects", projectId, "files", "raw")
+            .addQueryParameter("path", path)
+            .build(),
+        accessToken = accessToken,
+        maxBytes = MAX_MEDIA_BYTES,
+    )
+
+    private suspend fun fetchBinary(
+        url: HttpUrl,
+        accessToken: String,
+        maxBytes: Long,
+    ): Result<Pair<String, ByteArray>> = withContext(Dispatchers.IO) {
+        suspendRunCatching {
+            val request = authedBuilder(url, accessToken).get().build()
+            httpClient.newCall(request).await().use { response ->
+                if (!response.isSuccessful) {
+                    val errorBody = response.body?.string().orEmpty()
+                    throw parseError(response.code, errorBody)
+                }
+                val rawContentType = response.header("Content-Type")
+                    ?: response.body?.contentType()?.toString()
+                    ?: "application/octet-stream"
+                val mimeType = rawContentType.substringBefore(';').trim()
+                    .ifEmpty { "application/octet-stream" }
+                val bytes = response.body?.byteStream()?.use { input ->
+                    val out = ByteArrayOutputStream()
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0L
+                    while (true) {
+                        val read = input.read(buf)
+                        if (read <= 0) break
+                        total += read
+                        if (total > maxBytes) {
+                            throw BridgeApiException(
+                                statusCode = 413,
+                                errorCode = "MEDIA_TOO_LARGE",
+                                message = "Media exceeds mobile preview limit (${maxBytes / (1024 * 1024)} MB).",
+                            )
+                        }
+                        out.write(buf, 0, read)
+                    }
+                    out.toByteArray()
+                } ?: ByteArray(0)
+                mimeType to bytes
+            }
+        }
+    }
 
     suspend fun listModels(
         baseUrl: String,
@@ -728,5 +1083,6 @@ class BridgeApiClient(
         val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
         val OCTET_STREAM_MEDIA_TYPE = "application/octet-stream".toMediaType()
         const val MAX_ARTIFACT_BYTES = 8L * 1024L * 1024L
+        const val MAX_MEDIA_BYTES = 16L * 1024L * 1024L
     }
 }

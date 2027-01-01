@@ -99,6 +99,7 @@ val DefaultSlashCommands: List<SlashCommand> = listOf(
     SlashCommand("compact", "Summarize conversation context to free token budget"),
     SlashCommand("browser", "Search the web or interact with web pages"),
     SlashCommand("schedule", "Set a one-time timer or recurring cron schedule"),
+    SlashCommand("akagi", "Summon Akagi into this Interactive ACP room"),
     SlashCommand("boost", "Enable deep multi-perspective analysis and verification"),
 )
 

@@ -160,6 +160,30 @@ object WallpaperStorage {
         }
     }
 
+    suspend fun loadScaledResource(
+        context: Context,
+        resId: Int,
+        maxDimension: Int = MAX_DIMENSION_PX,
+    ): Bitmap? {
+        val key = "res_scaled:$resId|$maxDimension"
+        getCachedBitmap(key)?.let { return it }
+        return withContext(Dispatchers.IO) {
+            runCatching {
+                val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeResource(context.resources, resId, bounds)
+                if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return@runCatching null
+                val opts = BitmapFactory.Options().apply {
+                    inSampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDimension)
+                    inPreferredConfig = Bitmap.Config.RGB_565
+                }
+                val bitmap = BitmapFactory.decodeResource(context.resources, resId, opts)
+                    ?: return@runCatching null
+                bitmapCache.put(key, bitmap)
+                bitmap
+            }.getOrNull()
+        }
+    }
+
     suspend fun loadBlurredResource(
         context: Context,
         resId: Int,

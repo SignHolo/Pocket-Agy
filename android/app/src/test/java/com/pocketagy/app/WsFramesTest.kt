@@ -1,5 +1,7 @@
 package com.pocketagy.app
 
+import com.pocketagy.app.core.model.ConversationsResponse
+import com.pocketagy.app.core.model.HealthResponse
 import com.pocketagy.app.core.model.RunState
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.decodeServerFrame
@@ -37,9 +39,58 @@ class WsFramesTest {
 
         val pong = decodeServerFrame(
             json,
-            """{"type":"pong","ts":1733670000000}""",
+            """{"type":"pong","ts":1733670000000,"serverTs":1733670000450}""",
         ) as ServerFrame.Pong
         assertEquals(1733670000000L, pong.ts)
+        assertEquals(1733670000450L, pong.serverTs)
+
+        val legacyPong = decodeServerFrame(
+            json,
+            """{"type":"pong","ts":1733670000000}""",
+        ) as ServerFrame.Pong
+        assertEquals(1733670000000L, legacyPong.ts)
+        assertNull(legacyPong.serverTs)
+    }
+
+    @Test
+    fun decodesHealthClockAndCompleteSnapshotFlags() {
+        val health = json.decodeFromString(
+            HealthResponse.serializer(),
+            """{"status":"ok","service":"@pocket-agy/bridge","version":"0.1.0","protocolVersion":"1.0.0","hostMode":"sidecar","serverTime":"2026-12-16T10:00:00Z","serverEpochMs":1797415200000,"engines":{"liveAgy2Ready":true,"acpReady":true}}""",
+        )
+        assertEquals("2026-12-16T10:00:00Z", health.serverTime)
+        assertEquals(1797415200000L, health.serverEpochMs)
+
+        val convs = json.decodeFromString(
+            ConversationsResponse.serializer(),
+            """{"conversations":[],"nextPageToken":null,"isCompleteSnapshot":true}""",
+        )
+        assertTrue(convs.isCompleteSnapshot)
+
+        val legacyConvs = json.decodeFromString(
+            ConversationsResponse.serializer(),
+            """{"conversations":[],"nextPageToken":null}""",
+        )
+        assertFalse(legacyConvs.isCompleteSnapshot)
+    }
+
+    @Test
+    fun decodesTranscriptResetAndQueueUpdatedFrames() {
+        val reset = decodeServerFrame(
+            json,
+            """{"type":"transcript.reset","seq":19,"conversationId":"acp-1","steps":[],"latestStepIndex":2}""",
+        ) as ServerFrame.TranscriptResetFrame
+        assertEquals(19L, reset.seq)
+        assertEquals("acp-1", reset.conversationId)
+        assertEquals(2, reset.latestStepIndex)
+
+        val queue = decodeServerFrame(
+            json,
+            """{"type":"conversation.queue_updated","seq":20,"conversationId":"acp-1","items":[{"id":"q1","conversationId":"acp-1","content":"Next","deliveryMode":"queue","attachmentCount":0,"createdAt":"2026-12-16T10:00:00Z"}]}""",
+        ) as ServerFrame.ConversationQueueUpdatedFrame
+        assertEquals(20L, queue.seq)
+        assertEquals(1, queue.items.size)
+        assertEquals("Next", queue.items.single().content)
     }
 
     @Test

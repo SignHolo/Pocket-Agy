@@ -9,8 +9,10 @@ import {
 import {
   detectAwaitingDesktopInput,
   extractCleanUserText,
+  foldToolResultSteps,
   parseTranscriptLine,
   readTranscript,
+  TranscriptStore,
   TranscriptWatcher,
   type TranscriptStep,
 } from "../src/engines/liveAgy2/transcriptReader.js";
@@ -372,7 +374,13 @@ describe("transcriptReader & artifactReader", () => {
       "bridge/src/b.ts",
     ]);
     expect(overview.subagents).toEqual([
-      { id: "sub-1", role: "Codebase Researcher", status: "running" },
+      expect.objectContaining({
+        id: "sub-1",
+        role: "Codebase Researcher",
+        typeName: "research",
+        status: "running",
+        source: "tool_call",
+      }),
     ]);
 
     const readPlan = await readArtifactFile(brainDir, convId, "plan.md");
@@ -426,5 +434,233 @@ describe("transcriptReader & artifactReader", () => {
     await expect(readArtifactFile(brainDir, convId, "scratch/notes.md")).rejects.toThrow();
     await expect(readArtifactFile(brainDir, convId, "/etc/passwd")).rejects.toThrow();
     await expect(readArtifactFile(brainDir, convId, "C:\\Windows\\win.ini")).rejects.toThrow();
+  });
+
+  it("folds sequential tool-result steps into parent toolCalls and excludes .metadata.json artifacts", async () => {
+    const folded = foldToolResultSteps([
+      {
+        stepIndex: 10,
+        role: "assistant",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        createdAt: "2026-12-11T02:52:35Z",
+        model: "gemini-4-neon-xhigh",
+        content: null,
+        thinking: null,
+        toolCalls: [
+          { id: null, name: "read_file", summary: "Read File", argsJson: "{}", outputPreview: null, status: "done" },
+          { id: null, name: "run_command", summary: "Run tests", argsJson: "{}", outputPreview: null, status: "done" },
+        ],
+      },
+      {
+        stepIndex: 11,
+        role: "tool",
+        type: "GENERIC",
+        status: "DONE",
+        createdAt: "2026-12-11T02:52:36Z",
+        model: null,
+        content: "Created At: 2026-12-11T02:52:36+07:00\nCompleted At: 2026-12-11T02:52:36+07:00\nShowing lines 1-4 of 4",
+        thinking: null,
+        toolCalls: [],
+      },
+      {
+        stepIndex: 12,
+        role: "tool",
+        type: "GENERIC",
+        status: "DONE",
+        createdAt: "2026-12-11T02:52:37Z",
+        model: null,
+        content: "Created At: 2026-12-11T02:52:36+07:00\nCompleted At: 2026-12-11T02:52:37+07:00\nCommand exited with code 1.\nBoom",
+        thinking: null,
+        toolCalls: [],
+      },
+      {
+        stepIndex: 13,
+        role: "tool",
+        type: "GENERIC",
+        status: "DONE",
+        createdAt: "2026-12-11T02:52:38Z",
+        model: null,
+        content: "Created At: 2026-12-11T02:52:38+07:00\nCompleted At: 2026-12-11T02:52:38+07:00\nOK",
+        thinking: null,
+        toolCalls: [],
+      },
+    ]);
+
+    expect(folded).toHaveLength(1);
+    expect(folded[0]?.toolCalls[0]?.outputPreview).toBe("Showing lines 1-4 of 4");
+    expect(folded[0]?.toolCalls[0]?.status).toBe("done");
+    expect(folded[0]?.toolCalls[1]?.outputPreview).toBe("Command exited with code 1.\nBoom");
+    expect(folded[0]?.toolCalls[1]?.status).toBe("error");
+
+    const brainDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-meta-"));
+    tempDirs.push(brainDir);
+    const convId = "conv-meta";
+    await fs.mkdir(path.join(brainDir, convId), { recursive: true });
+    await fs.writeFile(path.join(brainDir, convId, "audit_report.md"), "# Report\n", "utf8");
+    await fs.writeFile(
+      path.join(brainDir, convId, "audit_report.md.metadata.json"),
+      JSON.stringify({ summary: "Report" }),
+      "utf8",
+    );
+
+    const overview = await listConversationOverview(brainDir, convId);
+    expect(overview.artifacts.map((a) => a.name)).toEqual(["audit_report.md"]);
+  });
+
+  it("hydrates truncated assistant/user content from transcript_full.jsonl without expanding huge tool outputs", async () => {
+    const brainDir = await fs.mkdtemp(path.join(os.tmpdir(), "agy-hydrate-"));
+    tempDirs.push(brainDir);
+
+    const convId = "conv-hydrate";
+    const logsDir = path.join(brainDir, convId, ".system_generated", "logs");
+    await fs.mkdir(logsDir, { recursive: true });
+
+    const fullAssistantReply = [
+      "### 1. Proposed Workspace Structure",
+      "",
+      "```text",
+      "Akagi/",
+      "├── AGENTS.md",
+      "└── memory/",
+      "```",
+      "",
+      "---",
+      "",
+      "### 4. Memory Lifecycle",
+      "1. **Always-On Wake-Up**",
+    ].join("\n");
+
+    const truncatedAssistantReply = [
+      "### 1. Proposed Workspace Structure",
+      "",
+      "```text",
+      "Akagi/",
+      "<truncated 5460 bytes>",
+      "---",
+      "### 4. Memory Lifecycle",
+    ].join("\n");
+
+    const compactLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:00Z",
+        content: "<USER_REQUEST>\nScaffold Akagi\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:10Z",
+        content: "Created At: 2026-12-12T17:44:10Z\n<truncated 99000 bytes>\ntail",
+        truncated_fields: ["content"],
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:33Z",
+        content: truncatedAssistantReply,
+        thinking: "short <truncated 1200 bytes>",
+        truncated_fields: ["content", "thinking"],
+      }),
+    ].join("\n") + "\n";
+
+    const fullLines = [
+      JSON.stringify({
+        step_index: 0,
+        source: "USER_EXPLICIT",
+        type: "USER_INPUT",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:00Z",
+        content: "<USER_REQUEST>\nScaffold Akagi\n</USER_REQUEST>",
+      }),
+      JSON.stringify({
+        step_index: 1,
+        source: "MODEL",
+        type: "GENERIC",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:10Z",
+        content: "Created At: 2026-12-12T17:44:10Z\n" + "X".repeat(50_000),
+      }),
+      JSON.stringify({
+        step_index: 2,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-12T17:44:33Z",
+        content: fullAssistantReply,
+        thinking: "Complete untruncated reasoning chain.",
+      }),
+    ].join("\n") + "\n";
+
+    await fs.writeFile(path.join(logsDir, "transcript.jsonl"), compactLines, "utf8");
+    await fs.writeFile(path.join(logsDir, "transcript_full.jsonl"), fullLines, "utf8");
+
+    // 1. TranscriptStore hydrates assistant content + thinking, keeps tool compact
+    const store = new TranscriptStore();
+    const snapshot = await store.readSnapshot(brainDir, convId);
+    const assistantStep = snapshot.steps.find((s) => s.stepIndex === 2);
+    const toolStep = snapshot.steps.find((s) => s.stepIndex === 1);
+    expect(assistantStep?.content).toBe(fullAssistantReply);
+    expect(assistantStep?.thinking).toBe("Complete untruncated reasoning chain.");
+    expect(toolStep?.content).toContain("<truncated 99000 bytes>");
+
+    // 2. readTranscript() also hydrates truncated assistant replies
+    const direct = await readTranscript(brainDir, convId);
+    expect(direct.find((s) => s.stepIndex === 2)?.content).toBe(fullAssistantReply);
+
+    // 3. TranscriptWatcher hydrates newly appended truncated replies even if full file flushes shortly after
+    const received: TranscriptStep[] = [];
+    const watcher = new TranscriptWatcher({
+      brainDir,
+      conversationId: convId,
+      afterStepIndex: 2,
+      initialByteOffset: snapshot.byteOffset,
+      initialFileIno: snapshot.fileIno,
+      initialStepSignatures: snapshot.stepSignatures,
+      pollIntervalMs: 40,
+      onStep: (step) => received.push(step),
+    });
+    watchers.push(watcher);
+    watcher.start();
+
+    await fs.appendFile(
+      path.join(logsDir, "transcript.jsonl"),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-12T17:45:00Z",
+        content: "```text\npart\n<truncated 500 bytes>",
+        truncated_fields: ["content"],
+      }) + "\n",
+      "utf8",
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    await fs.appendFile(
+      path.join(logsDir, "transcript_full.jsonl"),
+      JSON.stringify({
+        step_index: 3,
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        status: "DONE",
+        created_at: "2026-12-12T17:45:00Z",
+        content: "```text\npart\ncomplete\n```\n\n### Done",
+      }) + "\n",
+      "utf8",
+    );
+
+    await waitFor(() => received.some((s) => s.stepIndex === 3 && s.content?.includes("### Done")));
+    const finalEmitted = received.filter((s) => s.stepIndex === 3).at(-1);
+    expect(finalEmitted?.content).toBe("```text\npart\ncomplete\n```\n\n### Done");
   });
 });

@@ -377,6 +377,7 @@ describe("Pocket Agy bridge HTTP & WebSocket server", () => {
       expect(acpListRes.json()).toEqual({
         conversations: [],
         nextPageToken: null,
+        isCompleteSnapshot: false,
       });
 
       const cancelRes = await app.inject({
@@ -978,10 +979,12 @@ describe("Pocket Agy bridge HTTP & WebSocket server", () => {
 
       ws.send(JSON.stringify({ type: "ping", ts: 4242 }));
       await waitFor(() => frames.some((f) => f.type === "pong"));
-      expect(frames.find((f) => f.type === "pong")).toEqual({
+      const pongFrame = frames.find((f) => f.type === "pong");
+      expect(pongFrame).toMatchObject({
         type: "pong",
         ts: 4242,
       });
+      expect(typeof pongFrame?.serverTs).toBe("number");
 
       // Subscribe with cursor after step 0 -> replays step 1 and emits conversation.state
       ws.send(

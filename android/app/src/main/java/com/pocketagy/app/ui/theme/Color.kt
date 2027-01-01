@@ -33,6 +33,7 @@ val LightOnAccent = Color(0xFFFFFFFF)
 
 // Semantic Status Tokens
 val StatusRunning = Color(0xFF4ADE80)
+val StatusBackgroundTask = Color(0xFF4C9AFF)
 val StatusWarning = Color(0xFFFBBF24)
 val StatusError = Color(0xFFF87171)
 val AcpBadgeAccent = Color(0xFFA78BFA)

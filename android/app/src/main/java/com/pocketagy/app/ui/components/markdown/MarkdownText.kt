@@ -32,8 +32,10 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,18 +73,27 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.onBackground,
     onOpenFileLink: ((String) -> Unit)? = null,
+    isStreaming: Boolean = false,
 ) {
     val appearance = LocalAppearanceConfig.current
     val blocks = remember(markdown) { MarkdownParser.parse(markdown) }
     val uriHandler = LocalUriHandler.current
+    val currentOnOpenFileLink by rememberUpdatedState(onOpenFileLink)
+    val stableOpenFileLink: ((String) -> Unit)? = remember(onOpenFileLink != null) {
+        if (onOpenFileLink != null) {
+            { url -> currentOnOpenFileLink?.invoke(url) }
+        } else {
+            null
+        }
+    }
     val primaryColor = MaterialTheme.colorScheme.primary
     val codeBackground = MaterialTheme.colorScheme.surfaceVariant.copy(
-        alpha = if (appearance.hasActiveWallpaper) 0.85f else 1f,
+        alpha = if (appearance.hasActiveWallpaper) 0.56f else 0.68f,
     )
-    val codeColor = MaterialTheme.colorScheme.onSurface
+    val codeColor = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.94f)
     val mutedColor = MaterialTheme.colorScheme.onSurfaceVariant
-    val inlineCodeSize = (13f * appearance.fontScale).sp
-    val blockSpacing = (appearance.messageDensity.stepSpacingDp * 0.62f).coerceIn(8f, 14f).dp
+    val inlineCodeSize = (12.4f * appearance.fontScale).sp
+    val blockSpacing = (appearance.messageDensity.stepSpacingDp * 0.58f).coerceIn(7f, 13f).dp
 
     Column(
         modifier = modifier.fillMaxWidth(),
@@ -93,7 +104,7 @@ fun MarkdownText(
                 when (block) {
                     is MdBlock.Heading -> {
                         val headingStyle = headingStyleFor(block.level, appearance.fontScale)
-                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             buildInlineAnnotatedString(
                                 text = block.text,
                                 linkColor = primaryColor,
@@ -101,7 +112,7 @@ fun MarkdownText(
                                 codeColor = codeColor,
                                 inlineCodeSize = inlineCodeSize,
                                 uriHandler = uriHandler,
-                                onOpenFileLink = onOpenFileLink,
+                                onOpenFileLink = stableOpenFileLink,
                             )
                         }
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -119,7 +130,7 @@ fun MarkdownText(
                     }
 
                     is MdBlock.Paragraph -> {
-                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             buildInlineAnnotatedString(
                                 text = block.text,
                                 linkColor = primaryColor,
@@ -127,7 +138,7 @@ fun MarkdownText(
                                 codeColor = codeColor,
                                 inlineCodeSize = inlineCodeSize,
                                 uriHandler = uriHandler,
-                                onOpenFileLink = onOpenFileLink,
+                                onOpenFileLink = stableOpenFileLink,
                             )
                         }
                         Text(
@@ -138,7 +149,7 @@ fun MarkdownText(
                     }
 
                     is MdBlock.TaskList -> {
-                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             block.items.map { item ->
                                 item.checked to buildInlineAnnotatedString(
                                     text = item.text,
@@ -147,7 +158,7 @@ fun MarkdownText(
                                     codeColor = codeColor,
                                     inlineCodeSize = inlineCodeSize,
                                     uriHandler = uriHandler,
-                                    onOpenFileLink = onOpenFileLink,
+                                    onOpenFileLink = stableOpenFileLink,
                                 )
                             }
                         }
@@ -196,7 +207,7 @@ fun MarkdownText(
                     }
 
                     is MdBlock.BulletList -> {
-                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             block.items.map { item ->
                                 buildInlineAnnotatedString(
                                     text = item,
@@ -205,7 +216,7 @@ fun MarkdownText(
                                     codeColor = codeColor,
                                     inlineCodeSize = inlineCodeSize,
                                     uriHandler = uriHandler,
-                                    onOpenFileLink = onOpenFileLink,
+                                    onOpenFileLink = stableOpenFileLink,
                                 )
                             }
                         }
@@ -240,7 +251,7 @@ fun MarkdownText(
                     }
 
                     is MdBlock.OrderedList -> {
-                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotatedItems = remember(block.items, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             block.items.map { item ->
                                 buildInlineAnnotatedString(
                                     text = item,
@@ -249,7 +260,7 @@ fun MarkdownText(
                                     codeColor = codeColor,
                                     inlineCodeSize = inlineCodeSize,
                                     uriHandler = uriHandler,
-                                    onOpenFileLink = onOpenFileLink,
+                                    onOpenFileLink = stableOpenFileLink,
                                 )
                             }
                         }
@@ -281,6 +292,7 @@ fun MarkdownText(
                         CodeBlockCard(
                             code = block.code,
                             language = block.language,
+                            deferHighlight = isStreaming && blockIdx == blocks.lastIndex,
                         )
                     }
 
@@ -293,12 +305,12 @@ fun MarkdownText(
                             codeColor = codeColor,
                             inlineCodeSize = inlineCodeSize,
                             uriHandler = uriHandler,
-                            onOpenFileLink = onOpenFileLink,
+                            onOpenFileLink = stableOpenFileLink,
                         )
                     }
 
                     is MdBlock.Quote -> {
-                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+                        val annotated = remember(block.text, primaryColor, codeBackground, codeColor, inlineCodeSize) {
                             buildInlineAnnotatedString(
                                 text = block.text,
                                 linkColor = primaryColor,
@@ -306,7 +318,7 @@ fun MarkdownText(
                                 codeColor = codeColor,
                                 inlineCodeSize = inlineCodeSize,
                                 uriHandler = uriHandler,
-                                onOpenFileLink = onOpenFileLink,
+                                onOpenFileLink = stableOpenFileLink,
                             )
                         }
                         val quoteBg = MaterialTheme.colorScheme.surface.copy(
@@ -348,7 +360,7 @@ fun MarkdownText(
                             codeColor = codeColor,
                             inlineCodeSize = inlineCodeSize,
                             uriHandler = uriHandler,
-                            onOpenFileLink = onOpenFileLink,
+                            onOpenFileLink = stableOpenFileLink,
                         )
                     }
 
@@ -384,7 +396,7 @@ private fun MarkdownCalloutCard(
         CalloutKind.CAUTION -> StatusError to Icons.Rounded.ErrorOutline
     }
 
-    val bodyAnnotated = remember(callout.body, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+    val bodyAnnotated = remember(callout.body, linkColor, codeBackground, codeColor, inlineCodeSize) {
         buildInlineAnnotatedString(
             text = callout.body,
             linkColor = linkColor,
@@ -476,7 +488,7 @@ private fun MarkdownTable(
         }
     }
 
-    val headerCells = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+    val headerCells = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize) {
         (0 until columnCount).map { col ->
             buildInlineAnnotatedString(
                 text = table.header.getOrElse(col) { "" },
@@ -490,7 +502,7 @@ private fun MarkdownTable(
         }
     }
 
-    val bodyRows = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize, onOpenFileLink) {
+    val bodyRows = remember(table, columnCount, linkColor, codeBackground, codeColor, inlineCodeSize) {
         table.rows.map { row ->
             (0 until columnCount).map { col ->
                 buildInlineAnnotatedString(
@@ -668,9 +680,10 @@ private fun AnnotatedString.Builder.appendInlineNodes(
                         fontSize = inlineCodeSize,
                         color = codeColor,
                         background = codeBackground,
+                        letterSpacing = (-0.15).sp,
                     ),
                 ) {
-                    append("\u2009${inline.text}\u2009")
+                    append(" ${inline.text} ")
                 }
             }
 

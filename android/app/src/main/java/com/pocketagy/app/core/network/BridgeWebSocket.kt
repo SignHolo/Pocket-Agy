@@ -2,6 +2,7 @@ package com.pocketagy.app.core.network
 
 import com.pocketagy.app.core.model.ServerFrame
 import com.pocketagy.app.core.model.decodeServerFrame
+import com.pocketagy.app.core.model.encodePing
 import com.pocketagy.app.core.model.encodeSubscribe
 import com.pocketagy.app.core.model.encodeSubscribeGlobal
 import com.pocketagy.app.core.model.encodeUnsubscribe
@@ -210,6 +211,31 @@ class BridgeWebSocket(
         }
     }
 
+    /**
+     * Resets the tracked step cursor (used after ACP rollback / `transcript.reset`) so
+     * subsequent reconnects never stay stuck at a pre-rollback high watermark.
+     */
+    fun resetStepCursor(
+        conversationId: String,
+        latestStepIndex: Int,
+        seq: Long? = null,
+    ) {
+        synchronized(lock) {
+            lastStepIndexByConversation[conversationId] = latestStepIndex.coerceAtLeast(-1)
+            if (seq != null && seq >= 0L) {
+                recordSeqLocked(conversationId, seq)
+            }
+        }
+    }
+
+    internal fun trackedStepCursor(conversationId: String): Int? = synchronized(lock) {
+        lastStepIndexByConversation[conversationId]
+    }
+
+    internal fun trackedSeq(conversationId: String): Long? = synchronized(lock) {
+        lastSeqByConversation[conversationId]
+    }
+
     fun subscribe(conversationId: String, lastStepIndex: Int? = null) {
         synchronized(lock) {
             val alreadySubscribed = activeSubscriptions.contains(conversationId)
@@ -336,6 +362,8 @@ class BridgeWebSocket(
 
                 // Subscribe to global host changes (sidebar deltas, projects, quota)
                 webSocket.send(encodeSubscribeGlobal())
+                // Trigger an immediate RTT-compensated ping/pong for Host <-> Android clock sync
+                webSocket.send(encodePing(System.currentTimeMillis()))
 
                 for (convId in activeSubscriptions) {
                     webSocket.send(
@@ -363,6 +391,15 @@ class BridgeWebSocket(
                             lastStepIndexByConversation[frame.conversationId] = frame.step.stepIndex
                         }
                     }
+
+                    is ServerFrame.TranscriptResetFrame -> {
+                        recordSeqLocked(frame.conversationId, frame.seq)
+                        lastStepIndexByConversation[frame.conversationId] =
+                            frame.latestStepIndex.coerceAtLeast(-1)
+                    }
+
+                    is ServerFrame.ConversationQueueUpdatedFrame ->
+                        recordSeqLocked(frame.conversationId, frame.seq)
 
                     is ServerFrame.ConversationStateFrame ->
                         recordSeqLocked(frame.conversationId, frame.seq)

@@ -21,10 +21,14 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.rounded.GppMaybe
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.LinkOff
+import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Public
+import androidx.compose.material.icons.rounded.Shield
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -53,6 +57,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.pocketagy.app.core.model.HostProfile
+import com.pocketagy.app.core.model.PermissionMode
 import com.pocketagy.app.core.network.ConnectionProfile
 import com.pocketagy.app.ui.theme.StatusError
 import com.pocketagy.app.ui.theme.StatusRunning
@@ -64,9 +70,12 @@ fun SettingsScreen(
     themeMode: ThemeMode,
     dynamicColor: Boolean,
     backgroundMonitorEnabled: Boolean,
+    scrollToOpenKeyboard: Boolean = false,
+    defaultPermissionMode: PermissionMode = PermissionMode.REQUEST_REVIEW,
     hostUrl: String,
     hostName: String?,
     isPaired: Boolean,
+    hostProfiles: List<HostProfile> = emptyList(),
     activeProfile: ConnectionProfile,
     lanUrl: String,
     remoteUrl: String,
@@ -78,6 +87,9 @@ fun SettingsScreen(
     onDynamicColorChange: (Boolean) -> Unit,
     onOpenAppearanceStudio: () -> Unit = {},
     onBackgroundMonitorChange: (Boolean) -> Unit,
+    onScrollToOpenKeyboardChange: (Boolean) -> Unit = {},
+    onDefaultPermissionModeChange: (PermissionMode) -> Unit = {},
+    onOpenHostSwitcher: () -> Unit = {},
     onOpenPairing: () -> Unit,
     onUnpair: () -> Unit,
     onBack: () -> Unit,
@@ -132,7 +144,7 @@ fun SettingsScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(14.dp))
-                    .clickable(onClick = onOpenPairing),
+                    .clickable(onClick = if (hostProfiles.isNotEmpty()) onOpenHostSwitcher else onOpenPairing),
             ) {
                 Column(
                     modifier = Modifier.padding(16.dp),
@@ -177,11 +189,28 @@ fun SettingsScreen(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
-                    Text(
-                        text = "Tap to pair or change LAN / Tailscale URL",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = if (hostProfiles.size > 1) {
+                                "${hostProfiles.size} paired hosts saved · Tap to switch or add"
+                            } else {
+                                "Tap to switch hosts or pair another bridge"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.SwapHoriz,
+                            contentDescription = "Manage hosts",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp),
+                        )
+                    }
                 }
             }
 
@@ -403,6 +432,100 @@ fun SettingsScreen(
                         checked = dynamicColor,
                         onCheckedChange = onDynamicColorChange,
                     )
+                }
+            }
+
+            Text(
+                text = "Chat Behavior",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Scroll to Open Keyboard",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "Automatically pull up the keyboard when scrolling past the bottom of a chat",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = scrollToOpenKeyboard,
+                        onCheckedChange = onScrollToOpenKeyboardChange,
+                    )
+                }
+            }
+
+            Text(
+                text = "Default ACP Permissions",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            Surface(
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    PermissionMode.entries.forEach { mode ->
+                        val icon = when (mode) {
+                            PermissionMode.REQUEST_REVIEW -> Icons.Rounded.Lock
+                            PermissionMode.AUTO -> Icons.Rounded.Shield
+                            PermissionMode.TURBO -> Icons.Rounded.GppMaybe
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { onDefaultPermissionModeChange(mode) }
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            RadioButton(
+                                selected = defaultPermissionMode == mode,
+                                onClick = { onDefaultPermissionModeChange(mode) },
+                            )
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = if (defaultPermissionMode == mode) {
+                                    MaterialTheme.colorScheme.primary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = mode.label,
+                                    style = MaterialTheme.typography.titleSmall,
+                                )
+                                Text(
+                                    text = mode.description,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

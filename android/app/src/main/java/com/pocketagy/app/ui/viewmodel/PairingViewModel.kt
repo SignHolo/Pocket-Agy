@@ -19,6 +19,7 @@ import javax.inject.Inject
 
 data class PairingUiState(
     val hostUrl: String = ConnectionConfig.DEFAULT_BRIDGE_URL,
+    val profileLabel: String = "",
     val pin: String = "",
     val health: HealthResponse? = null,
     val isCheckingHealth: Boolean = false,
@@ -62,6 +63,27 @@ class PairingViewModel @Inject constructor(
                 health = null,
                 isCheckingHealth = false,
                 errorMessage = null,
+            )
+        }
+    }
+
+    fun updateProfileLabel(label: String) {
+        _uiState.update { state ->
+            state.copy(profileLabel = label.take(40))
+        }
+    }
+
+    fun prepareForNewHost() {
+        healthCheckJob?.cancel()
+        healthCheckJob = null
+        _uiState.update { state ->
+            state.copy(
+                profileLabel = "",
+                pin = "",
+                health = null,
+                isCheckingHealth = false,
+                errorMessage = null,
+                pairedSuccess = false,
             )
         }
     }
@@ -142,6 +164,7 @@ class PairingViewModel @Inject constructor(
                     baseUrl = hostUrl,
                     pin = pin,
                     deviceName = deviceName.trim().ifEmpty { "Android Device" },
+                    profileLabel = current.profileLabel.trim().takeIf { it.isNotEmpty() },
                 )
                     .onSuccess {
                         val normalized = hostUrl.trimEnd('/')
@@ -155,6 +178,7 @@ class PairingViewModel @Inject constructor(
                         _uiState.update {
                             it.copy(
                                 isPairing = false,
+                                profileLabel = "",
                                 pin = "",
                                 pairedSuccess = true,
                                 errorMessage = null,

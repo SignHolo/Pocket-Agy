@@ -57,12 +57,12 @@ fun buildPocketAgyTypography(appearance: AppearanceConfig): Typography {
         AppearanceConfig.MAX_LINE_HEIGHT,
     )
 
-    val headlineSize = 22f * scale
-    val titleMediumSize = 16f * chromeScale
-    val titleSmallSize = 14f * chromeScale
-    val bodyLargeSize = 15.5f * scale
-    val bodyMediumSize = 14f * scale
-    val bodySmallSize = 12.5f * scale
+    val headlineSize = 21f * scale
+    val titleMediumSize = 15.5f * chromeScale
+    val titleSmallSize = 13.8f * chromeScale
+    val bodyLargeSize = 14.8f * scale
+    val bodyMediumSize = 13.8f * scale
+    val bodySmallSize = 12.2f * scale
     val labelMediumSize = 12f * chromeScale
     val labelSmallSize = 11f * chromeScale
 
