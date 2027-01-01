@@ -3,7 +3,7 @@ package com.pocketagy.app.ui.chat
 import com.pocketagy.app.core.model.ToolCallItem
 import com.pocketagy.app.core.model.TranscriptStep
 
-internal sealed interface ChatDisplayItem {
+sealed interface ChatDisplayItem {
     val stableKey: String
     val contentType: String
 
